@@ -72,9 +72,46 @@ def overlaps(a, alen, b, blen):
 
 def main():
     if len(sys.argv) < 2:
-        raise SystemExit("usage: check-mmio.py <vendor_boot.img> [dtb-index]")
+        raise SystemExit("usage: check-mmio.py <vendor_boot.img> [dtb-index]\n"
+                         "       check-mmio.py <vendor_boot.img> --range <base> <size>")
 
     data = open(sys.argv[1], "rb").read()
+
+    # --range mode: answer "is this physical window free?" for a loader that is
+    # about to drop something at a hand-picked address (BootShim's FD_BASE).
+    if "--range" in sys.argv:
+        i = sys.argv.index("--range")
+        base = int(sys.argv[i + 1], 0)
+        length = int(sys.argv[i + 2], 0)
+        print("range 0x%08x..0x%08x (%d bytes)\n" % (base, base + length, length))
+        hits = 0
+        for n, (off, size) in enumerate(find_fdts(data)):
+            try:
+                fdt = Fdt(data[off:off + size])
+            except ValueError:
+                continue
+            for path, b, s, rn in regions(fdt):
+                if overlaps(base, length, b, s):
+                    print("[HIT ] dtb[%02d] %s%s  0x%x+0x%x" %
+                          (n, path, (" [%s]" % rn) if rn else "", b, s))
+                    hits += 1
+            for name, b, s in RESERVED:
+                if overlaps(base, length, b, s):
+                    print("[HIT ] dtb[%02d] reserved-memory %s  0x%x+0x%x" %
+                          (n, name, b, s))
+                    hits += 1
+            # reserved-memory carveouts straight from the DT (authoritative --
+            # the hardcoded RESERVED list is only a convenience subset).
+            for path, props, parent in fdt.walk_nodes():
+                if not path.startswith("/reserved-memory/"):
+                    continue
+                for b, s in reg_pairs(props, parent):
+                    if s and overlaps(base, length, b, s):
+                        print("[HIT ] dtb[%02d] %s  0x%x+0x%x" % (n, path, b, s))
+                        hits += 1
+        print("=> %s" % ("OVERLAPS (%d)" % hits if hits else "free in every DTB checked"))
+        return 0 if not hits else 1
+
     idx = int(sys.argv[2]) if len(sys.argv) > 2 else 11
     spans = find_fdts(data)
     if not 0 <= idx < len(spans):
