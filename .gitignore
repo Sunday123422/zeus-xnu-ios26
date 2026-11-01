@@ -1,0 +1,20 @@
+# build outputs and intermediates — never commit
+/out/
+build.log
+patch-report.txt
+series-report.txt
+buildtree.tgz
+
+# fetched at build time, not vendored (anchor to root: patches/xnu/ is source, not a build tree)
+/xnu/
+/xnu-pristine/
+/dxb/
+/external/slop/
+/kdk-headers/
+/sdk-kernel-platform/
+
+# editor / OS noise
+.DS_Store
+*.swp
+__pycache__/
+*.pyc
