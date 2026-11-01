@@ -114,16 +114,23 @@ static inline int fts_decode_point(const uint8_t *e, int super_resolution, struc
 	return 0;
 }
 
-/* Map a raw IC coordinate onto a pixel axis, clamping at the top end. */
+/*
+ * Map a raw IC coordinate onto a pixel *index*, i.e. the result is always in
+ * [0, dst_px - 1]. Reporting dst_px itself would be one past the last pixel and
+ * would put a touch on the wrong scanline at the very edge.
+ */
 static inline unsigned fts_scale(unsigned v, unsigned src_max, unsigned dst_px)
 {
+	unsigned px;
+
 	if (src_max == 0 || dst_px == 0) {
 		return 0;
 	}
 	if (v > src_max) {
 		v = src_max;
 	}
-	return (unsigned)(((uint64_t)v * (uint64_t)dst_px) / (uint64_t)src_max);
+	px = (unsigned)(((uint64_t)v * (uint64_t)dst_px) / (uint64_t)src_max);
+	return px < dst_px ? px : dst_px - 1;
 }
 
 #endif /* ZEUS_FTS_PROTO_H */

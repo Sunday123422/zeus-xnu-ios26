@@ -42,6 +42,20 @@ extern void *ml_io_map(vm_offset_t phys, vm_size_t size);
 extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len);
 extern void negroni_hid_touch(int id, int down, int x, int y);
 
+/* printf is intentionally NOT declared here.
+ *
+ * In the XNU build it comes from pexpert (kernel printf). On the host we need
+ * <stdio.h> to get a prototype at all. Declaring it ourselves does not work:
+ * gcc treats printf as a builtin returning `int` and rejects a competing
+ * `void printf(...)` under -Werror=builtin-declaration-mismatch, while XNU's
+ * kernel printf is not `int`. So: include the real header for host builds,
+ * and let XNU supply its own declaration in the kernel build.
+ *
+ * ZT_HOST_BUILD is set by the host syntax/unit checks only. */
+#ifdef ZT_HOST_BUILD
+#include <stdio.h>
+#endif
+
 /* Display panel is 1440x3200 (wm size); the IC reports in its own raw space. */
 #define ZT_PANEL_W		1440
 #define ZT_PANEL_H		3200
@@ -50,9 +64,16 @@ extern void negroni_hid_touch(int id, int down, int x, int y);
 #define ZT_RAW_Y_MAX		21600
 #define ZT_MAX_CONTACTS		10
 
-/* TLMM window covering GPIO16..23 in one mapping. */
-#define ZT_PINS_PA		(TLMM_BASE + TLMM_CTL(16))
-#define ZT_PINS_LEN		0x8000u
+/*
+ * TLMM window. Mapped from TLMM_BASE (pin 0) and sized to cover pin 22, so the
+ * absolute TLMM_CTL()/TLMM_IO() macros from tlmm.h apply directly.
+ *
+ * Do NOT map from pin 16 and then index with absolute pin numbers -- that is a
+ * silent +16 pin shift, and it is exactly the mistake this comment exists to
+ * prevent: RESET (pin 20) would land on pin 36's control register.
+ */
+#define ZT_PINS_PA		TLMM_BASE
+#define ZT_PINS_LEN		(TLMM_CTL(22) + 0x1000u)
 
 #define ZT_POLL_MS		10
 #define ZT_RESET_MS		10
@@ -81,35 +102,30 @@ static struct {
 	.raw_y_max = ZT_RAW_Y_MAX,
 };
 
-/* ---- pin plumbing ---- */
-
-static unsigned zt_pin(unsigned n)
-{
-	return (unsigned)(n - 16u) * 0x1000u;
-}
+/* ---- pin plumbing (absolute pin numbers, see ZT_PINS_PA) ---- */
 
 static void zt_cs(void *ctx, int v)
 {
 	(void)ctx;
-	*(volatile uint32_t *)(zt.tlmm + zt_pin(zt.pins.cs) + 4) = v ? TLMM_OUT : 0;
+	tlmm_out(zt.tlmm, zt.pins.cs, v);
 }
 
 static void zt_clk(void *ctx, int v)
 {
 	(void)ctx;
-	*(volatile uint32_t *)(zt.tlmm + zt_pin(zt.pins.clk) + 4) = v ? TLMM_OUT : 0;
+	tlmm_out(zt.tlmm, zt.pins.clk, v);
 }
 
 static void zt_mosi(void *ctx, int v)
 {
 	(void)ctx;
-	*(volatile uint32_t *)(zt.tlmm + zt_pin(zt.pins.mosi) + 4) = v ? TLMM_OUT : 0;
+	tlmm_out(zt.tlmm, zt.pins.mosi, v);
 }
 
 static int zt_miso(void *ctx)
 {
 	(void)ctx;
-	return (int)(*(volatile uint32_t *)(zt.tlmm + zt_pin(zt.pins.miso) + 4) & TLMM_IN);
+	return tlmm_in(zt.tlmm, zt.pins.miso);
 }
 
 static void zt_delay_us(unsigned us)
@@ -119,12 +135,12 @@ static void zt_delay_us(unsigned us)
 
 static int zt_attn(void)
 {
-	return (int)(*(volatile uint32_t *)(zt.tlmm + zt_pin(zt.pins.irq) + 4) & TLMM_IN);
+	return tlmm_in(zt.tlmm, zt.pins.irq);
 }
 
 static void zt_reset_line(int high)
 {
-	*(volatile uint32_t *)(zt.tlmm + zt_pin(zt.pins.reset) + 4) = high ? TLMM_OUT : 0;
+	tlmm_out(zt.tlmm, zt.pins.reset, high);
 }
 
 static void zt_pins_setup(void)
@@ -267,7 +283,12 @@ static int zt_probe_pin_order(void)
 		IOSleep(ZT_RESET_MS);
 		zt_reset_line(1);
 		IOSleep(ZT_BOOT_MS);
-		if (zt_read_chip_id(id) >= 0 && zt_chip_id_known(id)) {
+		/*
+		 * No vacuous "did the transfer succeed" test here: bit-banged SPI has
+		 * no ACK, so gs_xfer cannot fail. A dead link shows up as all-0x00 or
+		 * all-0xFF, which zt_chip_id_known() rejects.
+		 */
+		if (zt_read_chip_id(id) == 0 && zt_chip_id_known(id)) {
 			printf("ZEUS TOUCH: chip id %02x %02x, MISO=gpio%u MOSI=gpio%u\n",
 			       id[0], id[1], zt.pins.miso, zt.pins.mosi);
 			return 0;
@@ -278,8 +299,17 @@ static int zt_probe_pin_order(void)
 	return -1;
 }
 
-/* Read the IC's own resolution so we never depend on the DT's raw space. */
-static void zt_read_resolution(void)
+/*
+ * Read the system-info response and *log it*.
+ *
+ * Deliberately does not parse it: the layout of the LOAD_SYS_INFO reply is
+ * firmware dependent, and ftsCore.c only exposes it through structs that are
+ * filled by the vendor's own reader (a byte-for-byte port of which we do not
+ * have). Guessing field offsets here would silently set a wrong raw coordinate
+ * space, which is worse than keeping the DT values -- a wrong x_max scales every
+ * touch on the panel. Once the reply is captured on device, add the parse.
+ */
+static void zt_dump_sys_info(void)
 {
 	uint8_t cmd[3] = {
 		FTS_CMD_SYSTEM,
@@ -292,19 +322,11 @@ static void zt_read_resolution(void)
 	if (gs_xfer(&zt.bus, cmd, sizeof(cmd), info, sizeof(info)) < 0) {
 		return;
 	}
-	/*
-	 * Layout is firmware dependent; only trust an obviously sane pair, and keep
-	 * the DT values otherwise. Not fatal: scaling still works either way, it
-	 * just may not reach the last pixel.
-	 */
-	unsigned xmax = ((unsigned)info[2] << 8) | info[3];
-	unsigned ymax = ((unsigned)info[4] << 8) | info[5];
-
-	if (xmax > 1000 && ymax > 1000 && xmax != ymax) {
-		zt.raw_x_max = xmax;
-		zt.raw_y_max = ymax;
-		printf("ZEUS TOUCH: IC reports %ux%u\n", xmax, ymax);
-	}
+	printf("ZEUS TOUCH: sys info %02x %02x %02x %02x %02x %02x %02x %02x"
+	       " %02x %02x %02x %02x %02x %02x %02x %02x (raw space kept at %ux%u)\n",
+	       info[0], info[1], info[2], info[3], info[4], info[5], info[6], info[7],
+	       info[8], info[9], info[10], info[11], info[12], info[13], info[14],
+	       info[15], zt.raw_x_max, zt.raw_y_max);
 }
 
 static void zt_release_all(void)
@@ -349,7 +371,7 @@ zeus_touch_start(void)
 		printf("ZEUS TOUCH: no FTS part on SE4 pins 16..19; stopping\n");
 		return;
 	}
-	zt_read_resolution();
+	zt_dump_sys_info();
 	zt_set_active_mode();
 
 	printf("ZEUS TOUCH: running, raw %ux%u -> %dx%d, poll %d ms on ATTN\n",

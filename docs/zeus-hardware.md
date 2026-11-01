@@ -125,8 +125,16 @@ SE 编号 → 地址对照（`[DT]` `__symbols__`）：`se4 = 0x990000`、`se19 
 | 支持帧率 | 24 / 30 / 40 / 60 / 90 / 120 Hz | `[DT]` `timing@N` |
 | 实际运行 | 120 Hz，`mi_disp` + `msm_drm`，关机走 `DSI_CMD_SET_OFF` | `[DM]` |
 | MDP/DPU | `/soc/qcom,mdss_mdp@ae00000` → **0x0AE00000** | `[DT]` |
-| DSI0 ctrl / PHY | `0x0AE94000` / `0x0AE94900` | `[DT]` |
-| DSI1 ctrl / PHY | `0x0AE96000` / `0x0AE96900` | `[DT]` |
+| DSI0 ctrl | `0x0AE94000` +0x400（`mdp_intf_base` `0x0AE36000`） | `[DT]` |
+| DSI0 phy | **`0x0AE94400`** +0xA00（`pll_base` `0x0AE94900`，`dyn_refresh` `0x0AE94200`） | `[DT]` |
+| DSI1 ctrl | `0x0AE96000` +0x400（`mdp_intf_base` `0x0AE37000`） | `[DT]` |
+| DSI1 phy | **`0x0AE96400`** +0xA00（`pll_base` `0x0AE96900`，`dyn_refresh` `0x0AE96200`） | `[DT]` |
+
+> **更正 3**：早先把 DSI PHY 基址记成 `0x0AE94900`（DSI1 记成 `0x0AE96900`），
+> 错的。`qcom,dsi-phy-v4.3` 的 `reg-names` 是 `dsi_phy` / `pll_base` /
+> `dyn_refresh_base`，`dsi_phy` 才是基址 `0x0AE94400`；`0x0AE94900` 是 `pll_base`。
+> 节点名 `qcom,mdss_dsi_phy0@ae94900` 用的**是 pll_base 当 unit-address**，
+> 这就是看名字被带偏的原因。校验脚本 `scripts/check-mmio.py` 现在把三者都单列。
 
 ### 版式时序（l1 供应商，120 Hz）
 
@@ -166,7 +174,79 @@ GPU 是三者里**复用度最高**的一项：同一颗 Adreno 730，频率表�
 
 ---
 
-## 5. 对现有参考代码的复用结论
+## 5. 无线（WiFi / 蓝牙）
+
+两颗无线功能**都挂在 QCA6490 上**（WCN685x 家族），但走**两条完全不同的总线**：
+WiFi 走 PCIe，蓝牙走 QUP UART。这一点和 negroni（WCN685x + MHI 内联）不是一回事。
+
+### 5.1 WiFi：QCA6490 over PCIe0
+
+| 项 | 值 | 出处 |
+|---|---|---|
+| 节点 | `/soc/qcom,cnss-qca6490@b0000000` | `[DT]` |
+| `reg` / `reg-names` | `0xB0000000` +0x10000 / **`smmu_iova_ipa`** | `[DT]` |
+| 含义 | 这是 **IPA 的 IOMMU 虚拟窗口**，不是芯片寄存器块 | `[DT]` 语义 |
+| WiFi 寄存器怎么访问 | 经 **PCIe0 BAR**，不是 MMIO 直映射 | `[DT]` `pcie0_rp/cnss_pci` |
+| `wlan-en-gpio` | `<&tlmm 80 0>`（0x50），active-high | `[DT]` |
+| `qcom,bt-en-gpio` | `<&tlmm 81 0>` | `[DT]` |
+| 供电 | `vdd-wlan-io` 1.8 V、`aon`/`dig` 0.966 V、`rfa1` 1.9–2.1 V、`rfa2` 1.35 V | `[DT]` `*-config` |
+| 保留内存 | `cnss_wlan_region`，32 MiB，`shared-dma-pool` + `reusable` | `[DT]` |
+| **注意** | 该保留区 `alloc-ranges = <0 0 0 0xffffffff>`，**物理基址运行时才定** | `[DT]` |
+| 引脚状态 | `cnss_wlan_en_active` = output-high + pull-up + 16 mA；`sleep` = output-low + pull-down + 2 mA | `[DT]` |
+
+**PCIe0**（`/soc/qcom,pcie@1c00000`，`compatible = "qcom,pci-msm"`）：
+
+| `reg-names` | 基址 | 大小 |
+|---|---|---|
+| `parf` | `0x01C00000` | 0x3000 |
+| `phy` | `0x01C06000` | 0x2000 |
+| `dm_core` | `0x60000000` | 0xF1D |
+| `elbi` | `0x60000F20` | 0xA8 |
+| `iatu` | `0x60100000` | 0x1000 |
+| `conf` | `0x60100000` | 0x100000 |
+
+`ranges` 定义两个窗口：I/O `0x60200000`+1 MiB，MEM32 `0x60300000`+0x3D00000（61 MiB）。
+`perst-gpio = <&tlmm 94 0>`、`wake-gpio = <&tlmm 96 0>`；
+电压轨 `gdsc-vdd` / `vreg-1p8`(1.8 V) / `vreg-0p9`(0.9 V) / `vreg-cx` / `vreg-mx`；
+`qcom,smmu-sid-base = 0x1c00`；`qcom,aux-clk-freq = 20 MHz`；`drv-l1ss-timeout-us = 5000`。
+
+`[IO]` 实测印证：`60200000-63ffffff : qcom,pcie@1c00000`，其下 `60200000-603fffff : cnss`。
+
+### 5.2 蓝牙：QCA6490 over QUP UART (SE20)
+
+| 项 | 值 | 出处 |
+|---|---|---|
+| 电源/复位节点 | `/soc/bt_qca6490`，`compatible = "qcom,qca6490"` | `[DT]` |
+| 传输节点 | `/soc/qcom,qup_uart@894000`，`compatible = "qcom,msm-geni-serial-hs"`，`status = "ok"` | `[DT]` |
+| 基址 | **`0x00894000`** +0x4000，`reg-names = "se_phys"` | `[DT]` |
+| 引脚 | GPIO **76**(CTS) / **77**(RTS) / **78**(TX) / **79**(RX)，function `qup20` | `[DT]` |
+| 唤醒 | `qcom,wakeup-byte = 0xFD`（QCA H4 唤醒字节） | `[DT]` |
+| 中断 | `interrupts-extended = <&intc 587 4>, <&tlmm 79 4>` —— GENI IRQ + RX 引脚作 GPIO 中断 | `[DT]` |
+| `bt-reset-gpio` | `<&tlmm 81 0>` | `[DT]` |
+| `wl-reset-gpio` | `<&tlmm 80 0>` | `[DT]` |
+| `bt-sw-ctrl-gpio` | `<&tlmm 82 0>` | `[DT]` |
+| `xo-clk-gpio` | `<&tlmm 204 0>`（0xCC） | `[DT]` |
+| 时钟 | `ref3_clk` | `[DT]` |
+| 供电 | `aon`/`dig` 0.966 V、`rfa1` 1.9–2.1 V、`rfa2` 1.35 V、`asd` 2.8 V；`vreg_ipa = "s3e"` | `[DT]` |
+| 固件分区 | `bluetooth_a` / `bluetooth_b`，**FAT16** 文件系统，4 MiB | `[BK]` 本地解包 |
+
+控制台 UART 是另一个：`/soc/qcom,qup_uart@99c000`（`qcom,msm-geni-console`，SE7，GPIO26/27）。
+
+> 整簇引脚是连着的：**GPIO 76–79（BT UART）+ 80（WL_EN）+ 81（BT_EN）+ 82（SW_CTRL）**，
+> 外加 204（XO_CLK）和 PCIe 的 94/96。写引脚驱动时这一整段都要避开。
+
+### 5.3 一个必须记住的 DT 形态
+
+同一个 SE 地址上**同时存在 i2c / spi / uart 三个节点**（例如 `0x00990000` 上
+既有 `i2c@990000` 也有 `spi@990000`），靠各自的 `status` 决定哪个活。
+zeus 的触控 SE4：基础 DTB 里 `spi@990000` 是 `status = "disabled"`，
+由 **dtbo overlay 打开**；而 overlay 用标签引用（`target = <&spi4>`）产生匿名
+`__overlay__` 节点，所以**在 dtbo 里按节点名搜索是搜不到的**——别据此判断
+「DT 里没有这个设备」。
+
+---
+
+## 6. 对现有参考代码的复用结论
 
 | 模块 | 结论 |
 |---|---|
@@ -175,6 +255,8 @@ GPU 是三者里**复用度最高**的一项：同一颗 Adreno 730，频率表�
 | **触控协议层** | ❌ 参考是 Synaptics TouchComm（`syna_tcm.h`）。zeus 是 ST FTS，协议完全不同，必须重写。 |
 | **显示** | ❌ 1125×2436 常数 → 1440×3200，hack 逻辑要重做。 |
 | **GPU** | ✅ 同型号，Adreno 730 路径可复用，只需核对频率表。 |
+| **WiFi** | ❌ **不可复用**。negroni 是 WCN685x 内联 + MHI；zeus 是 QCA6490 走 PCIe。总线层都不一样。 |
+| **蓝牙** | ⚠️ 传输层形态相近（H4 over UART），但 negroni 的 UART 实例/引脚/上电时序全不同。 |
 
 ### TLMM 基址的推导（结论：不用改）
 
@@ -194,7 +276,7 @@ GPU 是三者里**复用度最高**的一项：同一颗 Adreno 730，频率表�
 
 ---
 
-## 6. 触控驱动的落地
+## 7. 触控驱动的落地
 
 按上面的事实写的第一版驱动在 `build/zeus-xnu-ios26/patches/zeus-touch/`：
 TLMM 引脚控制、位翻转 SPI 传输、FTS 协议解码、驱动主体、主机单元测试。
@@ -205,7 +287,7 @@ TLMM 引脚控制、位翻转 SPI 传输、FTS 协议解码、驱动主体、主
 `gcc -std=c99 -Wall -Wextra -Werror` 全过。
 未验证的部分：`zeus_touch.c` 只过了语法检查，没进 XNU 编译，没上机。
 
-## 7. 尚未确定 / 需上机确认
+## 8. 尚未确定 / 需上机确认
 
 1. **`HCR_EL2.APK/API`**：Gunyah 是否 trap EL1 写 PAC 密钥寄存器 —— 仍然只能上机证伪。
 2. **FTS 的 FTI 变体**（`FTS_CMD_HW_REG_R` 是 0xFA 还是 0xFB、`DUMMY_FIFO` 是 0 还是 1、

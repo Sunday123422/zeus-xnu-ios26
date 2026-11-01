@@ -25,14 +25,27 @@
 | `tlmm.h` | TLMM 引脚控制（MMIO） | 与参考实现同一套公式，已用 `pinctrl-waipio.h` 的 `REG_BASE`/`REG_SIZE` 证明等价 |
 | `gpio_spi.h` | 位翻转 SPI，模式 0，一次 CS 内「先发命令再读数据」 | ✅ 主机单元测试覆盖帧时序与 MSB-first |
 | `fts_proto.h` | FTS 命令/事件常量 + 8 字节事件解码 + 坐标缩放 | ✅ 主机单元测试覆盖 16 bit 与 12 bit 两种编码 |
-| `zeus_touch.c` | 驱动主体：复位、读芯片 ID、设扫描模式、轮询 ATTN、上报 | ⚠️ 只做了 `-fsyntax-only` 语法检查，**未进 XNU 编译，未上机** |
+| `zeus_touch.c` | 驱动主体：复位、读芯片 ID、设扫描模式、轮询 ATTN、上报 | ⚠️ 过了 `-fsyntax-only`（带 `-DZT_HOST_BUILD`），**未进 XNU 编译，未上机** |
 | `fts_proto_test.c` | 主机单元测试 | ✅ `gcc -std=c99 -Wall -Wextra -Werror` 全过 |
 
-跑测试：
+## 校验（两条都要跑）
+
+本机没有编译器，这两条是在 `156.225.28.3` 上跑的；目录布局必须是
+`<root>/zeus_touch/*.h`，因为源码用的是 `#include "zeus_touch/tlmm.h"`。
 
 ```sh
+# 1) 协议层单元测试：7 组用例，含帧时序、两处坐标编码、缩放边界
 gcc -std=c99 -Wall -Wextra -Werror -O2 -o fts_proto_test fts_proto_test.c && ./fts_proto_test
+
+# 2) 驱动本体语法检查：需要一个最小的 mach/vm_types.h 占位头
+gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only -DZT_HOST_BUILD -I. -Istub zeus_touch/zeus_touch.c
 ```
+
+`-DZT_HOST_BUILD` 只对主机检查有意义，作用见 `zeus_touch.c` 顶部关于 `printf`
+的注释：XNU 内核的 `printf` 由 pexpert 声明，而 gcc 把 `printf` 当返回 `int`
+的内建函数，自己声明一个 `void printf(...)` 会直接触发
+`-Werror=builtin-declaration-mismatch`。所以主机侧包含 `<stdio.h>`、
+内核侧不声明，两边都不打架。
 
 ## 集成
 

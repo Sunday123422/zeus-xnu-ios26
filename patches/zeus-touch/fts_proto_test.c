@@ -135,13 +135,25 @@ static void test_events_remaining(void)
 
 static void test_scale(void)
 {
+	/* fts_scale yields a pixel index: the top raw value maps to dst_px - 1. */
 	CHECK(fts_scale(0, 19140, 1440) == 0, "origin maps to 0");
-	CHECK(fts_scale(19140, 19140, 1440) == 1440, "top maps to 1440");
+	CHECK(fts_scale(19140, 19140, 1440) == 1439, "top maps to 1439, got %u",
+	      fts_scale(19140, 19140, 1440));
 	CHECK(fts_scale(9570, 19140, 1440) == 720, "mid maps to 720, got %u",
 	      fts_scale(9570, 19140, 1440));
-	CHECK(fts_scale(99999, 19140, 1440) == 1440, "clamps above max");
-	CHECK(fts_scale(21600, 21600, 3200) == 3200, "y top maps to 3200");
+	CHECK(fts_scale(99999, 19140, 1440) == 1439, "clamps above max");
+	CHECK(fts_scale(21600, 21600, 3200) == 3199, "y top maps to 3199, got %u",
+	      fts_scale(21600, 21600, 3200));
 	CHECK(fts_scale(100, 0, 1440) == 0, "zero source range is safe");
+	CHECK(fts_scale(100, 19140, 0) == 0, "zero destination range is safe");
+
+	/* Every raw value must land inside the panel, never on dst_px. */
+	for (unsigned v = 0; v <= 19140; v += 137) {
+		if (fts_scale(v, 19140, 1440) >= 1440) {
+			CHECK(0, "raw %u escaped the panel", v);
+			break;
+		}
+	}
 }
 
 /* ---- bit-bang SPI framing, against a mock target ---- */

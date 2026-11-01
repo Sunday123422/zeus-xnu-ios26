@@ -1,86 +1,73 @@
 #!/usr/bin/env python3
-"""Dump nodes from the first base DTB inside a vendor_boot image.
+"""Dump nodes from a base DTB inside a vendor_boot image.
 
 usage: dump-fdt.py <vendor_boot.img> <path-substring> [dtb-index]
+       dump-fdt.py <vendor_boot.img> --list      same as list-dtbs.py
+
+A vendor_boot image carries several FDT blobs; `--list` prints which is which
+so you can pick a dtb-index without guessing.
 """
-import struct
+import os
 import sys
 
-FDT_MAGIC = 0xD00DFEED
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from fdtlib import Fdt, as_text, find_fdts, fmt
 
 
-def walk(blob):
-    (magic, _tot, off_struct, off_strings, _rsv, _ver,
-     _lc, _bc, _ss, _st) = struct.unpack_from(">10I", blob, 0)
-    assert magic == FDT_MAGIC, "bad FDT magic"
-
-    def s(off):
-        e = blob.index(b"\0", off_strings + off)
-        return blob[off_strings + off:e].decode("utf-8", "replace")
-
-    p = off_struct
-    path, props = [], {}
-    while True:
-        tag = struct.unpack_from(">I", blob, p)[0]
-        p += 4
-        if tag == 1:
-            e = blob.index(b"\0", p)
-            path.append(blob[p:e].decode("utf-8", "replace"))
-            p = (e + 1 + 3) & ~3
-            props = {}
-        elif tag == 2:
-            yield "/" + "/".join(x for x in path if x), props
-            path.pop()
-            props = {}
-        elif tag == 3:
-            ln, no = struct.unpack_from(">II", blob, p)
-            p += 8
-            props[s(no)] = blob[p:p + ln]
-            p = (p + ln + 3) & ~3
-        elif tag == 4:
-            continue
-        elif tag == 9:
-            return
-
-
-def render(v):
-    if v and v[-1] == 0 and all(32 <= c < 127 or c == 0 for c in v):
-        parts = [x for x in v.rstrip(b"\0").split(b"\0") if x]
+def blobs(data):
+    out = []
+    for off, size in find_fdts(data):
         try:
-            return " ".join('"%s"' % x.decode() for x in parts)
-        except UnicodeDecodeError:
-            pass
-    if v and len(v) % 4 == 0:
-        be = struct.unpack(">%dI" % (len(v) // 4), v)
-        le = struct.unpack("<%dI" % (len(v) // 4), v)
-        if all(w < 0x10000000 for w in be):
-            return " ".join("0x%x" % w for w in be)
-    return v.hex()
+            out.append((off, size, Fdt(data[off:off + size])))
+        except ValueError:
+            continue
+    return out
 
 
-def find_fdts(d):
-    out, i = [], 0
-    while True:
-        i = d.find(b"\xd0\x0d\xfe\xed", i)
-        if i < 0:
-            return out
-        tot = struct.unpack_from(">I", d, i + 4)[0]
-        if 1024 < tot < 4 * 1024 * 1024 and i + tot <= len(d):
-            out.append((i, tot))
-        i += 1
+def root_ident(fdt):
+    model = compat = ""
+    for path, props in fdt.walk():
+        if path == "/":
+            model = as_text(props.get("model", b""))
+            compat = as_text(props.get("compatible", b""))
+            break
+    return model, compat
 
 
 def main():
-    d = open(sys.argv[1], "rb").read()
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: dump-fdt.py <vendor_boot.img> "
+                         "<path-substring>|--list [dtb-index]")
+
+    data = open(sys.argv[1], "rb").read()
+    found = blobs(data)
+    if not found:
+        raise SystemExit("no FDT blob found in image")
+
+    if sys.argv[2] == "--list":
+        for n, (off, size, fdt) in enumerate(found):
+            model, compat = root_ident(fdt)
+            print("[%02d] off=0x%08x size=%-7d %-30s | %s"
+                  % (n, off, size, model, compat))
+        return
+
     needle = sys.argv[2]
     idx = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-    off, size = find_fdts(d)[idx]
-    for path, props in walk(d[off:off + size]):
+    if not 0 <= idx < len(found):
+        raise SystemExit("dtb-index %d out of range (0..%d)" % (idx, len(found) - 1))
+
+    _off, _size, fdt = found[idx]
+    shown = 0
+    for path, props in fdt.walk():
         if needle not in path:
             continue
+        shown += 1
         print("\n=== %s" % path)
         for k, v in props.items():
-            print("  %-32s %s" % (k, render(v)))
+            print("  %-32s %s" % (k, fmt(k, v)))
+    if not shown:
+        raise SystemExit("no node path contains %r in dtb %d" % (needle, idx))
 
 
 if __name__ == "__main__":

@@ -63,12 +63,18 @@ class Fdt:
         end = self.blob.index(b"\0", base)
         return self.blob[base:end].decode("utf-8", "replace")
 
-    def walk(self):
-        """Yield (path, props) for every node, properties fully populated."""
+    def walk_nodes(self):
+        """Yield (path, props, parent_props) for every node.
+
+        `parent_props` is what decodes this node's `reg`: cell counts are
+        inherited from the *parent*, not from the node itself. /soc here is
+        1/1 while / is 2/2, so a fixed 4-cell assumption mangles PCIe's six
+        register windows into nonsense.
+        """
         blob = self.blob
         p = self.off_struct
         path = []
-        stack = [{}]          # parallel to `path`
+        frames = []           # frames[i] = props of path[i]
         while True:
             tag = struct.unpack_from(">I", blob, p)[0]
             p += 4
@@ -77,15 +83,17 @@ class Fdt:
                 name = blob[p:end].decode("utf-8", "replace")
                 p = (end + 1 + 3) & ~3
                 path.append(name)
-                stack.append({})
+                frames.append({})
             elif tag == FDT_END_NODE:
-                props = stack.pop()
-                yield "/" + "/".join(x for x in path if x), props
+                props = frames.pop()
+                node_path = "/" + "/".join(x for x in path if x)
                 path.pop()
+                parent = frames[-1] if frames else None
+                yield node_path, props, parent
             elif tag == FDT_PROP:
                 ln, nameoff = struct.unpack_from(">II", blob, p)
                 p += 8
-                stack[-1][self._str(nameoff)] = blob[p:p + ln]
+                frames[-1][self._str(nameoff)] = blob[p:p + ln]
                 p = (p + ln + 3) & ~3
             elif tag == FDT_NOP:
                 continue
@@ -93,6 +101,11 @@ class Fdt:
                 return
             else:
                 raise ValueError("bad FDT tag %d at offset %d" % (tag, p))
+
+    def walk(self):
+        """Yield (path, props) for every node, properties fully populated."""
+        for path, props, _parent in self.walk_nodes():
+            yield path, props
 
     def paths(self):
         return [p for p, _ in self.walk()]
@@ -112,7 +125,7 @@ def find_fdts(data):
 
 
 def as_str(val):
-    """Property value -> 'a' 'b' string list."""
+    """Property value -> 'a' 'b' quoted string list."""
     if not val:
         return ""
     parts = [x for x in val.rstrip(b"\0").split(b"\0") if x]
@@ -122,6 +135,11 @@ def as_str(val):
         return val.hex()
 
 
+def as_text(val):
+    """Unquoted variant, for places that print a single identifier."""
+    return as_str(val).replace('"', "")
+
+
 def as_cells(val):
     """Property value -> big-endian cell list (FDT cells are big-endian)."""
     if not val or len(val) % 4:
@@ -129,14 +147,66 @@ def as_cells(val):
     return list(struct.unpack(">%dI" % (len(val) // 4), val))
 
 
+def looks_like_str(val):
+    """NUL-terminated printable ASCII with at least one non-NUL byte.
+
+    The `strip` guard matters: <0 0 0 0> is also "printable" if you only look
+    at the trailing NUL, and would silently render as an empty string.
+    """
+    if not val or val[-1] != 0 or not val.strip(b"\0"):
+        return False
+    return all(32 <= c < 127 or c == 0 for c in val)
+
+
+def reg_pairs(props, parent):
+    """Decode `reg` into [(base, size)] using the PARENT's address/size cells.
+
+    Getting this wrong is silent: /soc on this platform is 1/1 but / is 2/2, so
+    assuming 2/2 everywhere turns PCIe's six (base,size) windows into garbage
+    that still looks like plausible small numbers.
+    """
+    cells = as_cells(props.get("reg", b""))
+    if not cells:
+        return []
+    ac, sc = 2, 1                       # devicetree spec defaults
+    if parent:
+        a = as_cells(parent.get("#address-cells", b""))
+        s = as_cells(parent.get("#size-cells", b""))
+        if a:
+            ac = a[0]
+        if s:
+            sc = s[0]
+    per = ac + sc
+    if per <= 0 or len(cells) % per:
+        return []
+    out = []
+    for i in range(0, len(cells), per):
+        base = 0
+        for c in cells[i:i + ac]:
+            base = (base << 32) | c
+        size = 0
+        for c in cells[i + ac:i + per]:
+            size = (size << 32) | c
+        out.append((base, size))
+    return out
+
+
+def reg_names(props):
+    return [x for x in as_text(props.get("reg-names", b"")).split() if x]
+
+
+STR_KEYS = frozenset((
+    "compatible", "model", "status", "clock-names", "pinctrl-names",
+    "reg-names", "dma-names", "function", "pins", "label", "names",
+    "qcom,wireless-fw-name", "fts,fw-name", "fts,limit-name",
+))
+
+
 def fmt(key, val):
-    if key in ("compatible", "model", "status", "clock-names", "pinctrl-names",
-               "reg-names", "dma-names", "function", "pins", "label",
-               "qcom,wireless-fw-name", "fts,fw-name", "fts,limit-name"):
+    """Render a property for human consumption."""
+    if key in STR_KEYS or looks_like_str(val):
         return as_str(val)
     cells = as_cells(val)
-    if cells is not None and all(c < 0x10000000 for c in cells):
-        return " ".join("0x%x" % c for c in cells)
     if cells is not None:
         return " ".join("0x%x" % c for c in cells)
     return val.hex()
