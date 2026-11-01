@@ -124,6 +124,52 @@ series: 157 applied, 98 applied+rules, 0 replaced, 40 skipped, 0 errors
 
 **尚未验证的**：真正的编译与链接。这一步只能在 macOS 上做，跑一次 CI 即知。
 
+## 第一次云端构建（2026-11-01，成功）
+
+`workflow_dispatch` 默认参数（`DEVELOPMENT` / `arm64` / `26.5`），run 41347023892。
+
+| 步骤 | 耗时 |
+|---|---|
+| Checkout Xcode 27 | 3s |
+| Fetch dxb + pinned slop | 2s |
+| Fetch xnu source | 5s |
+| Patch dxb build.sh | <1s |
+| KDK headers | 13s |
+| Deps | 6s |
+| **Build** | **208s** |
+
+产物 `kernel.development.negroni`：
+
+```
+size      22,605,328 bytes
+sha256    824fcc20b4965e7b5097370999b2a5114d979ae0f2354cd7d9de8fae4c073e7b
+magic     0xfeedfacf            (64-bit Mach-O)
+cputype   0x0100000c            CPU_TYPE_ARM64
+cpusubtype 0x00000000           CPU_SUBTYPE_ARM64_ALL   ← stage 1，符合预期
+filetype  2                    MH_EXECUTE
+```
+
+内核内嵌版本串（直接从二进制里读出来的）：
+
+```
+Darwin Kernel Version 25.5.0: Wed Jun 17 23:28:50 UTC 2026; runner:xnu-12377.121.6
+```
+
+补丁报告与 Linux 预跑**逐字一致**：`157 applied, 98 applied+rules, 40 skipped, 0 errors`；
+dxb 侧 6 应用 2 跳过，与文档吻合。
+
+二进制里能查到 `NegroniPlatformExpert`（IOKit 匹配表）、`negroni*` 符号，
+而 **`NEGRONI RAM` 不存在**——正是 0401 被跳过的直接证据，说明补丁集状态与报告自洽。
+
+参考实现的同配置产物是 22,547,872 字节；我们多 57,456 字节，对得上那 6 条较新的补丁。
+
+## 切换 runner（长期保险）
+
+`runs-on` 已参数化。`xcode-27` 一旦改名或下架，把 `runner` 输入改成
+`macos-26` / `macos-15`（需自备 Xcode 27）或 `self-hosted` 即可，工作流其余部分不用动。
+「Checkout Xcode 27」这一步本身也是防御性的：找不到 `Xcode_27*.app` 时退到最新的那个。
+
+
 
 ## 许可与归属
 
