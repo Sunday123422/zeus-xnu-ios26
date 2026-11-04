@@ -187,4 +187,32 @@ edit(
     ],
 )
 
+
+# 7 -- force-loading the KDK's libTightbeam.a breaks a plain arm64 build: the
+#      runner's KDK carries only x86_64/arm64e slices, and its .exports file
+#      then makes kextsymboltool reject the link ("exported name not in import
+#      list").  Keep XNU_CONFIG_TIGHTBEAM at 0; osfmk/kern/exclaves.c still
+#      references tb_transport_startup, which edit 6 stubs out.
+edit(
+    "makedefs/MakeInc.def",
+    [
+        (
+            "tightbeam config",
+            "ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)\n"
+            "XNU_CONFIG_TIGHTBEAM := 1\n"
+            "TIGHTBEAM_IN_SDK := 1\n"
+            "else ifneq ($(wildcard $(KDKROOT)/usr/local/lib/kernel/platform/libTightbeam.a),)\n"
+            "XNU_CONFIG_TIGHTBEAM := 1\n"
+            "endif\n",
+            "#\n"
+            "# zeus: the KDK ships libTightbeam.a without a plain arm64 slice.\n"
+            "# Force-loading it fails the link, and its .exports file then makes\n"
+            "# kextsymboltool reject the result.  Keep it out of the build; the\n"
+            "# one reference (tb_transport_startup) is stubbed in negroni_early.c.\n"
+            "#\n"
+            "XNU_CONFIG_TIGHTBEAM := 0\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
