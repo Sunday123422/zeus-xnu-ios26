@@ -1,52 +1,84 @@
 #!/usr/bin/env python3
-"""Point the negroni bootstrap console at zeus's panel.
+"""zeus customisation of the negroni kernel tree.
 
-`osfmk/arm64/negroni_early.c` (added by the negroni series) prints early boot
-stages straight into the framebuffer.  Its geometry is compiled for the OnePlus
-10 Pro: 1080x2412 with 1080-pixel rows.
+Three edits, each anchored on exact text so a changed tree fails loudly:
 
-zeus is 1440x3200 with 5760-byte rows, so every line lands on the wrong
-scanline: the "NEGRONI EARLY nn: ..." text smears and the per-stage bars turn
-into a handful of dashes near the bottom of the panel.  That is exactly what
-the phone showed after the first successful kernel hand-off -- proof that the
-kernel was running, but unreadable.
+  1. osfmk/arm64/negroni_early.c -- bootstrap console geometry
+       negroni is 1080x2412 / stride 1080; zeus is 1440x3200 / stride 1440.
+       With the wrong stride every early line lands on the wrong scanline and
+       the stage bars smear into a few dashes.
 
-Run after the negroni series (workflow hook `ZEUS_XNU`) so it edits the final
-source.  Idempotent: re-running on an already patched tree is a no-op.
+  2. osfmk/arm64/start.s -- the stage-0 white band
+       It is painted at `0xb8000000 + 2380 * 4320` (negroni geometry) before
+       any stack or page table exists.  Point it at zeus's bottom rows.
+
+  3. osfmk/arm64/arm_vm_init.c -- a mark at function entry
+       The series only marks the *end* of arm_vm_init (stages 10-14), so a
+       hang inside start.s and a hang inside VM setup look identical.  Stage 4
+       here bisects the two.
+
+Idempotent: re-running on an already patched tree is a no-op.
 """
 
-import re
 import sys
 from pathlib import Path
 
 if len(sys.argv) != 2:
     sys.exit("usage: early-console.py <xnu tree>")
 
-path = Path(sys.argv[1]) / "osfmk/arm64/negroni_early.c"
-if not path.is_file():
-    sys.exit(f"zeus: {path} missing; is the negroni series applied?")
-
-OLD_NEW = {
-    "EARLY_WIDTH": ("1080u", "1440u"),
-    "EARLY_HEIGHT": ("2412u", "3200u"),
-    "EARLY_STRIDE": ("(4320u / 4)", "(5760u / 4)"),
-}
-
-text = path.read_text()
+xnu = Path(sys.argv[1])
 report = []
 
-for name, (old, new) in OLD_NEW.items():
-    found = re.search(rf"^#define {name} +{re.escape(old)}[ \t]*$", text, re.M)
-    if found:
-        text = text[: found.start()] + f"#define {name} {new}" + text[found.end():]
-        report.append(f"{name} {old} -> {new}")
-        continue
 
-    if re.search(rf"^#define {name} +{re.escape(new)}[ \t]*$", text, re.M):
-        report.append(f"{name} already {new}")
-        continue
+def edit(rel, pairs):
+    path = xnu / rel
+    if not path.is_file():
+        sys.exit(f"zeus: {path} missing; is the negroni series applied?")
+    text = path.read_text()
+    for label, old, new in pairs:
+        if new in text:
+            report.append(f"{label}: already")
+            continue
+        if old not in text:
+            sys.exit(f"zeus: {rel}: anchor for {label!r} not found")
+        text = text.replace(old, new, 1)
+        report.append(f"{label}: patched")
+    path.write_text(text)
 
-    sys.exit(f"zeus: unexpected {name} definition in {path}")
 
-path.write_text(text)
-print("zeus early console: " + "; ".join(report))
+# 1 -- geometry of the bootstrap console
+edit(
+    "osfmk/arm64/negroni_early.c",
+    [
+        ("width", "#define EARLY_WIDTH 1080u", "#define EARLY_WIDTH 1440u"),
+        ("height", "#define EARLY_HEIGHT 2412u", "#define EARLY_HEIGHT 3200u"),
+        ("stride", "#define EARLY_STRIDE (4320u / 4)", "#define EARLY_STRIDE (5760u / 4)"),
+    ],
+)
+
+# 2 -- stage 0 band, painted straight into the framebuffer with no stack
+edit(
+    "osfmk/arm64/start.s",
+    [
+        (
+            "stage0 band origin",
+            "MOV64\tx0, (0xb8000000 + 2380 * 4320)",
+            "MOV64\tx0, (0xb8000000 + 3168 * 5760)",
+        ),
+        ("stage0 band stride", "\tmov\t\tx4, #4320\n", "\tmov\t\tx4, #5760\n"),
+    ],
+)
+
+# 3 -- bisect: did we reach VM setup at all?
+edit(
+    "osfmk/arm64/arm_vm_init.c",
+    [
+        (
+            "arm_vm_init entry mark",
+            "\t/*\n\t * Get the virtual and physical kernel-managed memory base from boot_args.\n\t */\n\tgVirtBase = args->virtBase;",
+            '\tnegroni_early_mark(4, "arm_vm_init entered");\n\n\t/*\n\t * Get the virtual and physical kernel-managed memory base from boot_args.\n\t */\n\tgVirtBase = args->virtBase;',
+        ),
+    ],
+)
+
+print("zeus customisation: " + "; ".join(report))
