@@ -50,6 +50,7 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '26.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: NEGRONI
+  ZEUS_XNU: ${{ github.workspace }}/scripts/zeus/early-console.py
   ARCH_STRING: ${{ inputs.arch_string || 'arm64' }}
 
 jobs:
@@ -118,6 +119,23 @@ jobs:
           print("series hook installed")
           PY
           grep -n 'NEGRONI_SERIES' dxb/build.sh
+
+      - name: Patch dxb build.sh (zeus customisation hook)
+        run: |
+          set -euo pipefail
+          python3 -I - dxb/build.sh <<'PY'
+          import sys
+          p = sys.argv[1]
+          t = open(p).read()
+          anchor = ('            [ "$rc" = 0 ] || { error "negroni series: unexpected result (series-report.txt)"; exit 1; }\n'
+                    '        fi\n')
+          assert t.count(anchor) == 1, "negroni series hook changed"
+          zeus = ('        if [ -n "${ZEUS_XNU:-}" ]; then\n'
+                  '            python3 -I "${ZEUS_XNU}" "${WORK_DIR}/xnu" || { error "zeus customisation failed"; exit 1; }\n'
+                  '        fi\n')
+          open(p, "w").write(t.replace(anchor, anchor + zeus))
+          print("zeus hook installed")
+          PY
 
       - name: KDK headers
         if: ${{ inputs.fetch_kdk == true }}
