@@ -135,4 +135,29 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
 else:
     report.append("start.s probes: already")
 
+# 5 -- the splash-framebuffer block write hardcodes the page holding the V=P L2
+#      table as `bootstrap_pagetables + 2*PGBYTES`.  That is only true when the
+#      kernel's L1 index is 0, i.e. when bring-up RAM sits in the first gigabyte
+#      window the tables cover.  On zeus the window lands at 0x840000000
+#      (L1 index 33), so the L2 pages are allocated in a different order and
+#      this store can land on the real V=P or KVA table -- which would explain
+#      a fault exactly at the moment the MMU is enabled.
+edit(
+    "osfmk/arm64/start.s",
+    [
+        (
+            "splash fb block write",
+            "\tstr\t\tx11, [x13, x12, lsl #TTE_SHIFT]\n#endif\n",
+            "\t/*\n"
+            "\t * zeus: this store assumes the V=P L2 page sits at\n"
+            "\t * bootstrap_pagetables + 2*PGBYTES, which only holds when the\n"
+            "\t * kernel's L1 index is 0.  Our window is at L1 index 33, so the\n"
+            "\t * page order differs and this would corrupt a live table.\n"
+            "\t * The framebuffer is mapped later by arm_vm_init anyway.\n"
+            "\t */\n"
+            "#endif\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
