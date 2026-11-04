@@ -130,6 +130,11 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
                 "\tMOV64   x0, SCTLR_EL1_DEFAULT\n",
                 "\tZEUS_BAND 2\n\tMOV64   x0, SCTLR_EL1_DEFAULT\n",
             ),
+            (
+                "probe after MMU on",
+                "\tMSR_SCTLR_EL1_X0\n\tisb\t\tsy\n",
+                "\tMSR_SCTLR_EL1_X0\n\tisb\t\tsy\n\tZEUS_BAND 3\n",
+            ),
         ],
     )
 else:
