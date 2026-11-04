@@ -199,20 +199,24 @@ jobs:
           ls -la out || true
           file out/kernel.* 2>/dev/null || true
 
-      - name: Publish kernel to artifacts branch
-        if: success()
+      - name: Publish to artifacts branch
+        if: always()
         run: |
-          set -euo pipefail
-          test -f out/kernel.development.negroni || { echo "no kernel built"; exit 0; }
+          set -uo pipefail
           d=$(mktemp -d)
           cd "$d"
           git init -q
           git config user.email "ci@zeus.local"
           git config user.name "zeus ci"
-          cp "$GITHUB_WORKSPACE/out/kernel.development.negroni" .
-          shasum -a 256 kernel.development.negroni > SHA256SUMS
-          git add kernel.development.negroni SHA256SUMS
-          git commit -q -m "kernel ${GITHUB_SHA:0:7} run ${GITHUB_RUN_NUMBER} (artifacts-branch)"
+          copied=0
+          for f in kernel.development.negroni build.log series-report.txt patch-report.txt; do
+            if [ -f "$GITHUB_WORKSPACE/out/$f" ]; then cp "$GITHUB_WORKSPACE/out/$f" .; copied=1; fi
+            if [ -f "$GITHUB_WORKSPACE/$f" ]; then cp "$GITHUB_WORKSPACE/$f" .; copied=1; fi
+          done
+          if [ "$copied" = 0 ]; then echo "nothing to publish"; exit 0; fi
+          shasum -a 256 kernel.development.negroni > SHA256SUMS 2>/dev/null || true
+          git add -A
+          git commit -q -m "run ${GITHUB_RUN_NUMBER} ${GITHUB_SHA:0:7} (artifacts-branch)"
           git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:artifacts
           echo "pushed to artifacts branch"
         env:
