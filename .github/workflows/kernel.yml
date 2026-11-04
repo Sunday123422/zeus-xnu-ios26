@@ -39,6 +39,9 @@ on:
         description: "runner label. xcode-27 is a GitHub *preview* image; fall back to macos-26 / macos-15 (bring your own Xcode 27), or a self-hosted Mac"
         default: "xcode-27"
 
+permissions:
+  contents: write
+
 concurrency:
   group: kernel-ios26-${{ github.ref }}
   cancel-in-progress: true
