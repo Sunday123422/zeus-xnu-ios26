@@ -63,7 +63,7 @@ edit(
         (
             "stage0 band origin",
             "MOV64\tx0, (0xb8000000 + 2380 * 4320)",
-            "MOV64\tx0, (0xb8000000 + 3168 * 5760)",
+            "MOV64\tx0, (0xb8000000 + 2400 * 5760)",
         ),
         ("stage0 band stride", "\tmov\t\tx4, #4320\n", "\tmov\t\tx4, #5760\n"),
     ],
@@ -94,7 +94,7 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
         " * fixed row, one x offset per probe site.  No stack, no page tables.\n"
         " */\n"
         ".macro ZEUS_BAND idx\n"
-        "\tMOV64\tx7, (0xb8000000 + 3150 * 5760 + ((\\idx) * 160))\n"
+        "\tMOV64\tx7, (0xb8000000 + 2500 * 5760 + ((\\idx) * 200))\n"
         "\tmov\tw6, #-1\n"
         "\tmov\tx5, #8\n"
         ".Lzb_row\\@:\n"
@@ -120,6 +120,11 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
                 macro + ".align 2\n\t.globl EXT(start_first_cpu)\n",
             ),
             ("probe at common_start", "\ncommon_start:\n", "\ncommon_start:\n\tZEUS_BAND 1\n"),
+            (
+                "probe after stage0 band",
+                "\tb.ne\tLnegroni_mark_row\n\tdsb\t\tsy\n#endif\n",
+                "\tb.ne\tLnegroni_mark_row\n\tdsb\t\tsy\n\tZEUS_BAND 0\n#endif\n",
+            ),
             (
                 "probe before MMU on",
                 "\tMOV64   x0, SCTLR_EL1_DEFAULT\n",
