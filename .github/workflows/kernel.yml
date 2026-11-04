@@ -14,6 +14,8 @@ name: kernel-ios26
 # patch 0005) is stage 2 and needs the HCR_EL2 question answered on the phone first.
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       kernel_config:
@@ -193,6 +195,25 @@ jobs:
           (cd out && shasum -a 256 kernel.* > SHA256SUMS 2>/dev/null) || true
           ls -la out || true
           file out/kernel.* 2>/dev/null || true
+
+      - name: Publish kernel to artifacts branch
+        if: success()
+        run: |
+          set -euo pipefail
+          test -f out/kernel.development.negroni || { echo "no kernel built"; exit 0; }
+          d=$(mktemp -d)
+          cd "$d"
+          git init -q
+          git config user.email "ci@zeus.local"
+          git config user.name "zeus ci"
+          cp "$GITHUB_WORKSPACE/out/kernel.development.negroni" .
+          shasum -a 256 kernel.development.negroni > SHA256SUMS
+          git add kernel.development.negroni SHA256SUMS
+          git commit -q -m "kernel ${GITHUB_SHA:0:7} run ${GITHUB_RUN_NUMBER} (artifacts-branch)"
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:artifacts
+          echo "pushed to artifacts branch"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/upload-artifact@v4
         if: always()
