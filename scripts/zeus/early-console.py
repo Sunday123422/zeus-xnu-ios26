@@ -81,4 +81,52 @@ edit(
     ],
 )
 
+# 4 -- two framebuffer probes inside the MMU bring-up.
+#      Everything before common_start is register-only, so the kernel can only
+#      die at a memory access: the page-table writes, the `bl` calls that need
+#      the stack, or the first access after the MMU is on.  These two blocks
+#      need no stack, no page tables and no calls; they clobber x4-x7 only.
+if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
+    macro = (
+        "#if defined(NEGRONI)\n"
+        "/*\n"
+        " * zeus probe: paint a white block straight into the framebuffer at a\n"
+        " * fixed row, one x offset per probe site.  No stack, no page tables.\n"
+        " */\n"
+        ".macro ZEUS_BAND idx\n"
+        "\tMOV64\tx7, (0xb8000000 + 3150 * 5760 + ((\\idx) * 160))\n"
+        "\tmov\tw6, #-1\n"
+        "\tmov\tx5, #8\n"
+        ".Lzb_row\\@:\n"
+        "\tmov\tw4, #32\n"
+        ".Lzb_pix\\@:\n"
+        "\tstr\tw6, [x7], #4\n"
+        "\tsubs\tw4, w4, #1\n"
+        "\tb.ne\t.Lzb_pix\\@\n"
+        "\tadd\tx7, x7, #(5760 - 128)\n"
+        "\tsubs\tx5, x5, #1\n"
+        "\tb.ne\t.Lzb_row\\@\n"
+        "\tdsb\tsy\n"
+        ".endm\n"
+        "#endif\n\n"
+    )
+    edit(
+        "osfmk/arm64/start.s",
+        [
+            (
+                "probe macro",
+                ".align 2\n\t.globl EXT(start_first_cpu)\n",
+                macro + ".align 2\n\t.globl EXT(start_first_cpu)\n",
+            ),
+            ("probe at common_start", "\ncommon_start:\n", "\ncommon_start:\n\tZEUS_BAND 1\n"),
+            (
+                "probe before MMU on",
+                "\tMOV64   x0, SCTLR_EL1_DEFAULT\n",
+                "\tZEUS_BAND 2\n\tMOV64   x0, SCTLR_EL1_DEFAULT\n",
+            ),
+        ],
+    )
+else:
+    report.append("start.s probes: already")
+
 print("zeus customisation: " + "; ".join(report))
