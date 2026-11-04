@@ -165,4 +165,26 @@ edit(
     ],
 )
 
+# 6 -- the GitHub macOS runner's KDK ships libTightbeam.a with x86_64 and
+#      arm64e slices only, so building DEVELOPMENT for plain arm64 leaves
+#      _tb_transport_startup undefined and the link fails.  Exclaves are not
+#      used during bring-up; a stub is enough and keeps us independent of the
+#      runner image's KDK contents.
+edit(
+    "osfmk/arm64/negroni_early.c",
+    [
+        (
+            "tightbeam stub",
+            "#endif /* NEGRONI */",
+            "/*\n"
+            " * zeus: the KDK's libTightbeam.a has no plain arm64 slice, so the\n"
+            " * link leaves _tb_transport_startup undefined.  Exclaves are not\n"
+            " * used during bring-up; the stub keeps the build working.\n"
+            " */\n"
+            "void tb_transport_startup(void) { }\n\n"
+            "#endif /* NEGRONI */",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
