@@ -121,6 +121,20 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
             ),
             ("probe at common_start", "\ncommon_start:\n", "\ncommon_start:\n\tZEUS_BAND 1\n"),
             (
+                "probe at very first instruction",
+                "	.globl EXT(start_first_cpu)
+LEXT(start_first_cpu)
+
+	// Unlock the core for debugging
+",
+                "	.globl EXT(start_first_cpu)
+LEXT(start_first_cpu)
+	ZEUS_BAND 5
+
+	// Unlock the core for debugging
+",
+            ),
+            (
                 "probe after stage0 band",
                 "\tb.ne\tLnegroni_mark_row\n\tdsb\t\tsy\n#endif\n",
                 "\tb.ne\tLnegroni_mark_row\n\tdsb\t\tsy\n\tZEUS_BAND 0\n#endif\n",
