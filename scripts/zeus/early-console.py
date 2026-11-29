@@ -145,30 +145,18 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
 else:
     report.append("start.s probes: already")
 
-# 5 -- the splash-framebuffer block write hardcodes the page holding the V=P L2
-#      table as `bootstrap_pagetables + 2*PGBYTES`.  That is only true when the
-#      kernel's L1 index is 0, i.e. when bring-up RAM sits in the first gigabyte
-#      window the tables cover.  On zeus the window lands at 0x840000000
-#      (L1 index 33), so the L2 pages are allocated in a different order and
-#      this store can land on the real V=P or KVA table -- which would explain
-#      a fault exactly at the moment the MMU is enabled.
-edit(
-    "osfmk/arm64/start.s",
-    [
-        (
-            "splash fb block write",
-            "\tstr\t\tx11, [x13, x12, lsl #TTE_SHIFT]\n#endif\n",
-            "\t/*\n"
-            "\t * zeus: this store assumes the V=P L2 page sits at\n"
-            "\t * bootstrap_pagetables + 2*PGBYTES, which only holds when the\n"
-            "\t * kernel's L1 index is 0.  Our window is at L1 index 33, so the\n"
-            "\t * page order differs and this would corrupt a live table.\n"
-            "\t * The framebuffer is mapped later by arm_vm_init anyway.\n"
-            "\t */\n"
-            "#endif\n",
-        ),
-    ],
-)
+# 5 -- KEEP the splash-framebuffer block write (2026-11-29 correction).
+#
+# The earlier version of this script deleted the negroni FB block store because
+# "the window lands at L1 index 33 on zeus".  That index was computed with 4K
+# page assumptions; the kernel uses 16K pages, where the L1 index of BOTH the
+# window (0x841004000) and the framebuffer (0xB8000000) is 0 -- the same
+# geometry as the proven-good negroni port.  Deleting the store left the
+# framebuffer unmapped when the MMU comes on, and the kernel died exactly at
+# ZEUS_BAND 3, the first framebuffer access after SCTLR_EL1.M=1 (white bands
+# 0/1/2 and the stage0 block did paint; band 3 never did, boot photo
+# 2026-11-29 23:5x).  zeus needs this store exactly like negroni does.
+
 
 # 6 -- the GitHub macOS runner's KDK ships libTightbeam.a with x86_64 and
 #      arm64e slices only, so building DEVELOPMENT for plain arm64 leaves
