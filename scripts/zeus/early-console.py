@@ -216,15 +216,28 @@ edit(
 #      pointer: pc=0 instruction abort, 2026-11-30.  The built-in HMAC-SHA256
 #      DRBG (the same one early_random uses) is registered instead, from
 #      STARTUP(EARLY_BOOT) which runs before vm_commpage_init.
-NEGRONI_PRNG = r'''#if defined(NEGRONI)
+#
+#      The same startup also installs the crypto KPI table (g_crypto_funcs),
+#      the second half of the kext-less story: vm_map_store_crypto_init
+#      (STARTUP EARLY_BOOT) dispatches crypto_random_kmem_ctx_size through
+#      it and data-aborts on the NULL table (pc 0x7ba37d4, ESR 0x96000005).
+#      Patching libkern/crypto/corecrypto_rand.c does NOT work: the KDK
+#      archive provides that object and the linker never pulls our
+#      recompiled copy, so the registration happens here instead.  Only the
+#      RNG members are filled; other crypto KPI members stay NULL until a
+#      real crypto port lands.
+NEGRONI_PRNG = r"""#if defined(NEGRONI)
 /*
  * The corecrypto kext normally installs the kernel PRNG. NEGRONI has no such
  * kext: use the built-in HMAC-SHA256 DRBG, just as early_random does. A
  * single mutex serializes generation and reseeding across all CPUs. This
  * favors a small, auditable bring-up implementation over per-CPU scaling.
- * This registers only the PRNG, not the unrelated g_crypto_funcs table.
+ * This registers the PRNG and the RNG members of the crypto KPI table.
  */
 #include <kern/startup.h>
+#include <libkern/crypto/register_crypto.h>
+
+extern void read_random(void *buffer, unsigned int numBytes);
 
 static LCK_GRP_DECLARE(negroni_prng_group, "negroni-prng");
 static LCK_MTX_DECLARE(negroni_prng_lock, &negroni_prng_group);
@@ -330,6 +343,58 @@ negroni_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx,
 	lck_mtx_unlock(&negroni_prng_lock);
 }
 
+/* Crypto KPI RNG members: the corecrypto kext installs this table on Apple
+ * hardware; without it the crypto_random_* wrappers dereference NULL.  The
+ * PRNG is global, so the per-context state is unused. */
+static void
+negroni_crypto_random_generate(__unused crypto_random_ctx_t ctx, void *random,
+    size_t random_size)
+{
+	read_random(random, (unsigned int)random_size);
+}
+
+static void
+negroni_crypto_random_uniform(__unused crypto_random_ctx_t ctx, uint64_t bound,
+    uint64_t *random)
+{
+	uint64_t v, limit;
+
+	if (bound <= 1) {
+		*random = 0;
+		return;
+	}
+	limit = UINT64_MAX - (UINT64_MAX % bound);
+	do {
+		read_random(&v, sizeof(v));
+	} while (v >= limit);
+	*random = v % bound;
+}
+
+static size_t
+negroni_crypto_random_kmem_ctx_size(void)
+{
+	return sizeof(uint64_t);
+}
+
+static void
+negroni_crypto_random_kmem_init(__unused crypto_random_ctx_t ctx)
+{
+}
+
+static struct ccrng_state *
+negroni_ccrng_fn(__unused int *error)
+{
+	return NULL;
+}
+
+static struct crypto_functions negroni_crypto_functions = {
+	.ccrng_fn = negroni_ccrng_fn,
+	.random_generate_fn = negroni_crypto_random_generate,
+	.random_uniform_fn = negroni_crypto_random_uniform,
+	.random_kmem_ctx_size_fn = negroni_crypto_random_kmem_ctx_size,
+	.random_kmem_init_fn = negroni_crypto_random_kmem_init,
+};
+
 __startup_func
 static void
 negroni_prng_startup(void)
@@ -345,12 +410,13 @@ negroni_prng_startup(void)
 		.init_with_getentropy = negroni_prng_init_with_getentropy,
 	};
 	register_and_init_prng(&negroni_prng_ctx, &funcs);
+	(void)register_crypto_functions(&negroni_crypto_functions);
 	kprintf("NEGRONI PRNG: HMAC-SHA256 registered\n");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, negroni_prng_startup);
 #endif /* NEGRONI */
 
-'''
+"""
 edit(
     "osfmk/prng/prng_random.c",
     [
@@ -364,133 +430,6 @@ edit(
             "\t\t     .di         = &ccsha256_ltc_di,\n"
             "\t\t     .strictFIPS = 0,\n"
             "\t     }};\n\n" + NEGRONI_PRNG,
-        ),
-    ],
-)
-
-# 9 -- the crypto KPI table (g_crypto_funcs) is installed by the corecrypto
-#      kext, which this port does not have.  vm_map_store_crypto_init()
-#      (STARTUP EARLY_BOOT) calls crypto_random_kmem_ctx_size() and takes a
-#      NULL data abort (pc 0x7ba37d4, ESR 0x96000005, 2026-11-30).  Route the
-#      four random wrappers through the kernel PRNG when the table is absent;
-#      the other crypto KPI users (flow_divert, NFS) already null-check it.
-edit(
-    "libkern/crypto/corecrypto_rand.c",
-    [
-        (
-            "crypto kpi fallback decl",
-            "#include <libkern/crypto/rand.h>\n",
-            "#include <libkern/crypto/rand.h>\n"
-            "\n"
-            "#if defined(NEGRONI)\n"
-            "/*\n"
-            " * This port has no corecrypto kext, so the crypto KPI table\n"
-            " * (g_crypto_funcs) stays NULL.  Fall back to the kernel PRNG (the\n"
-            " * NEGRONI HMAC-SHA256 DRBG registered at EARLY_BOOT) for the random\n"
-            " * functions; early users such as vm_map_store_crypto_init need them\n"
-            " * before the kext could ever load.\n"
-            " */\n"
-            "extern void read_random(void *buffer, unsigned int numBytes);\n"
-            "#endif\n",
-        ),
-        (
-            "crypto kpi generate fallback",
-            "void\n"
-            "crypto_random_generate(\n"
-            "\tcrypto_random_ctx_t ctx,\n"
-            "\tvoid *random,\n"
-            "\tsize_t random_size)\n"
-            "{\n"
-            "\tg_crypto_funcs->random_generate_fn(ctx, random, random_size);\n"
-            "}\n",
-            "void\n"
-            "crypto_random_generate(\n"
-            "\tcrypto_random_ctx_t ctx,\n"
-            "\tvoid *random,\n"
-            "\tsize_t random_size)\n"
-            "{\n"
-            "#if defined(NEGRONI)\n"
-            "\tif (g_crypto_funcs == NULL) {\n"
-            "\t\tread_random(random, (unsigned int)random_size);\n"
-            "\t\treturn;\n"
-            "\t}\n"
-            "#endif\n"
-            "\tg_crypto_funcs->random_generate_fn(ctx, random, random_size);\n"
-            "}\n",
-        ),
-        (
-            "crypto kpi uniform fallback",
-            "void\n"
-            "crypto_random_uniform(\n"
-            "\tcrypto_random_ctx_t ctx,\n"
-            "\tuint64_t bound,\n"
-            "\tuint64_t *random)\n"
-            "{\n"
-            "\tg_crypto_funcs->random_uniform_fn(ctx, bound, random);\n"
-            "}\n",
-            "void\n"
-            "crypto_random_uniform(\n"
-            "\tcrypto_random_ctx_t ctx,\n"
-            "\tuint64_t bound,\n"
-            "\tuint64_t *random)\n"
-            "{\n"
-            "#if defined(NEGRONI)\n"
-            "\tif (g_crypto_funcs == NULL) {\n"
-            "\t\tuint64_t v, limit;\n"
-            "\t\tif (bound <= 1) {\n"
-            "\t\t\t*random = 0;\n"
-            "\t\t\treturn;\n"
-            "\t\t}\n"
-            "\t\tlimit = UINT64_MAX - (UINT64_MAX % bound);\n"
-            "\t\tdo {\n"
-            "\t\t\tread_random(&v, sizeof(v));\n"
-            "\t\t} while (v >= limit);\n"
-            "\t\t*random = v % bound;\n"
-            "\t\treturn;\n"
-            "\t}\n"
-            "#endif\n"
-            "\tg_crypto_funcs->random_uniform_fn(ctx, bound, random);\n"
-            "}\n",
-        ),
-        (
-            "crypto kpi ctx size fallback",
-            "size_t\n"
-            "crypto_random_kmem_ctx_size(void)\n"
-            "{\n"
-            "\treturn g_crypto_funcs->random_kmem_ctx_size_fn();\n"
-            "}\n",
-            "size_t\n"
-            "crypto_random_kmem_ctx_size(void)\n"
-            "{\n"
-            "#if defined(NEGRONI)\n"
-            "\tif (g_crypto_funcs == NULL) {\n"
-            "\t\t/* The context is unused; the kernel PRNG is global. */\n"
-            "\t\treturn sizeof(uint64_t);\n"
-            "\t}\n"
-            "#endif\n"
-            "\treturn g_crypto_funcs->random_kmem_ctx_size_fn();\n"
-            "}\n",
-        ),
-        (
-            "crypto kpi kmem init fallback",
-            "void\n"
-            "crypto_random_kmem_init(\n"
-            "\tcrypto_random_ctx_t ctx)\n"
-            "{\n"
-            "\tg_crypto_funcs->random_kmem_init_fn(ctx);\n"
-            "}\n",
-            "void\n"
-            "crypto_random_kmem_init(\n"
-            "\tcrypto_random_ctx_t ctx)\n"
-            "{\n"
-            "#if defined(NEGRONI)\n"
-            "\tif (g_crypto_funcs == NULL) {\n"
-            "\t\t(void)ctx;\n"
-            "\t\treturn;\n"
-            "\t}\n"
-            "#endif\n"
-            "\tg_crypto_funcs->random_kmem_init_fn(ctx);\n"
-            "}\n",
         ),
     ],
 )
