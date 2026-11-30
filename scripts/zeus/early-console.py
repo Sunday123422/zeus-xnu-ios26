@@ -368,4 +368,131 @@ edit(
     ],
 )
 
+# 9 -- the crypto KPI table (g_crypto_funcs) is installed by the corecrypto
+#      kext, which this port does not have.  vm_map_store_crypto_init()
+#      (STARTUP EARLY_BOOT) calls crypto_random_kmem_ctx_size() and takes a
+#      NULL data abort (pc 0x7ba37d4, ESR 0x96000005, 2026-11-30).  Route the
+#      four random wrappers through the kernel PRNG when the table is absent;
+#      the other crypto KPI users (flow_divert, NFS) already null-check it.
+edit(
+    "libkern/crypto/corecrypto_rand.c",
+    [
+        (
+            "crypto kpi fallback decl",
+            "#include <libkern/crypto/rand.h>\n",
+            "#include <libkern/crypto/rand.h>\n"
+            "\n"
+            "#if defined(NEGRONI)\n"
+            "/*\n"
+            " * This port has no corecrypto kext, so the crypto KPI table\n"
+            " * (g_crypto_funcs) stays NULL.  Fall back to the kernel PRNG (the\n"
+            " * NEGRONI HMAC-SHA256 DRBG registered at EARLY_BOOT) for the random\n"
+            " * functions; early users such as vm_map_store_crypto_init need them\n"
+            " * before the kext could ever load.\n"
+            " */\n"
+            "extern void read_random(void *buffer, unsigned int numBytes);\n"
+            "#endif\n",
+        ),
+        (
+            "crypto kpi generate fallback",
+            "void\n"
+            "crypto_random_generate(\n"
+            "\tcrypto_random_ctx_t ctx,\n"
+            "\tvoid *random,\n"
+            "\tsize_t random_size)\n"
+            "{\n"
+            "\tg_crypto_funcs->random_generate_fn(ctx, random, random_size);\n"
+            "}\n",
+            "void\n"
+            "crypto_random_generate(\n"
+            "\tcrypto_random_ctx_t ctx,\n"
+            "\tvoid *random,\n"
+            "\tsize_t random_size)\n"
+            "{\n"
+            "#if defined(NEGRONI)\n"
+            "\tif (g_crypto_funcs == NULL) {\n"
+            "\t\tread_random(random, (unsigned int)random_size);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "#endif\n"
+            "\tg_crypto_funcs->random_generate_fn(ctx, random, random_size);\n"
+            "}\n",
+        ),
+        (
+            "crypto kpi uniform fallback",
+            "void\n"
+            "crypto_random_uniform(\n"
+            "\tcrypto_random_ctx_t ctx,\n"
+            "\tuint64_t bound,\n"
+            "\tuint64_t *random)\n"
+            "{\n"
+            "\tg_crypto_funcs->random_uniform_fn(ctx, bound, random);\n"
+            "}\n",
+            "void\n"
+            "crypto_random_uniform(\n"
+            "\tcrypto_random_ctx_t ctx,\n"
+            "\tuint64_t bound,\n"
+            "\tuint64_t *random)\n"
+            "{\n"
+            "#if defined(NEGRONI)\n"
+            "\tif (g_crypto_funcs == NULL) {\n"
+            "\t\tuint64_t v, limit;\n"
+            "\t\tif (bound <= 1) {\n"
+            "\t\t\t*random = 0;\n"
+            "\t\t\treturn;\n"
+            "\t\t}\n"
+            "\t\tlimit = UINT64_MAX - (UINT64_MAX % bound);\n"
+            "\t\tdo {\n"
+            "\t\t\tread_random(&v, sizeof(v));\n"
+            "\t\t} while (v >= limit);\n"
+            "\t\t*random = v % bound;\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "#endif\n"
+            "\tg_crypto_funcs->random_uniform_fn(ctx, bound, random);\n"
+            "}\n",
+        ),
+        (
+            "crypto kpi ctx size fallback",
+            "size_t\n"
+            "crypto_random_kmem_ctx_size(void)\n"
+            "{\n"
+            "\treturn g_crypto_funcs->random_kmem_ctx_size_fn();\n"
+            "}\n",
+            "size_t\n"
+            "crypto_random_kmem_ctx_size(void)\n"
+            "{\n"
+            "#if defined(NEGRONI)\n"
+            "\tif (g_crypto_funcs == NULL) {\n"
+            "\t\t/* The context is unused; the kernel PRNG is global. */\n"
+            "\t\treturn sizeof(uint64_t);\n"
+            "\t}\n"
+            "#endif\n"
+            "\treturn g_crypto_funcs->random_kmem_ctx_size_fn();\n"
+            "}\n",
+        ),
+        (
+            "crypto kpi kmem init fallback",
+            "void\n"
+            "crypto_random_kmem_init(\n"
+            "\tcrypto_random_ctx_t ctx)\n"
+            "{\n"
+            "\tg_crypto_funcs->random_kmem_init_fn(ctx);\n"
+            "}\n",
+            "void\n"
+            "crypto_random_kmem_init(\n"
+            "\tcrypto_random_ctx_t ctx)\n"
+            "{\n"
+            "#if defined(NEGRONI)\n"
+            "\tif (g_crypto_funcs == NULL) {\n"
+            "\t\t(void)ctx;\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "#endif\n"
+            "\tg_crypto_funcs->random_kmem_init_fn(ctx);\n"
+            "}\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
