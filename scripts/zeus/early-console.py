@@ -122,7 +122,7 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
             ("probe at common_start", "\ncommon_start:\n", "\ncommon_start:\n\tZEUS_BAND 1\n"),
             (
                 "probe at very first instruction",
-                "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\tZEUS_BAND 5\n\n\t// Unlock the core for debugging\n",
+                "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\n\t// Unlock the core for debugging\n",
                 "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\tZEUS_BAND 5\n\n\t// Unlock the core for debugging\n",
             ),
             (
@@ -468,7 +468,7 @@ edit(
     [
         (
             "gunyah wdt raise at entry",
-            "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\n\t// Unlock the core for debugging\n",
+            "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\tZEUS_BAND 5\n\n\t// Unlock the core for debugging\n",
             "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n"
             "#if defined(NEGRONI)\n"
             "\t/* Gunyah virtual watchdog: raise the bite time immediately.  This OEM\n"
@@ -481,6 +481,7 @@ edit(
             "\tmovk\tx2, #0x0009, lsl #16\t\t/* 600000 ms */\n"
             "\tsmc\t#0\n"
             "#endif\n"
+            "\tZEUS_BAND 5\n"
             "\n\t// Unlock the core for debugging\n",
         ),
     ],
