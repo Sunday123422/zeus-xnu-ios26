@@ -122,7 +122,7 @@ if "ZEUS_BAND" not in (xnu / "osfmk/arm64/start.s").read_text():
             ("probe at common_start", "\ncommon_start:\n", "\ncommon_start:\n\tZEUS_BAND 1\n"),
             (
                 "probe at very first instruction",
-                "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\n\t// Unlock the core for debugging\n",
+                "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\tZEUS_BAND 5\n\n\t// Unlock the core for debugging\n",
                 "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\tZEUS_BAND 5\n\n\t// Unlock the core for debugging\n",
             ),
             (
@@ -235,6 +235,8 @@ NEGRONI_PRNG = r"""#if defined(NEGRONI)
  * This registers the PRNG and the RNG members of the crypto KPI table.
  */
 #include <kern/startup.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
 #include <libkern/crypto/register_crypto.h>
 
 extern void read_random(void *buffer, unsigned int numBytes);
@@ -450,6 +452,91 @@ edit(
             '\t\t\t    (void*)get_saved_state_sp(state),\n'
             '\t\t\t    (void*)get_saved_state_lr(state),\n'
             '\t\t\t    (void*)get_saved_state_reg(state, 8));',
+        ),
+    ],
+)
+
+# 11 -- the OEM firmware arms the Gunyah VM watchdog for this VM: Android's
+#       gh_virt_wdt pets it through SMC, and without a pet the VM resets ~23 s
+#       after power-on whatever the kernel is doing (2026-12-01 boots died at
+#       uptime ~20.7 s with no panic).  Raise the bite time in the first
+#       instructions of start_first_cpu so the kernel gets room, using the same
+#       SMC ids as the uke UniXNU port: 0x86000008 = set time (x1 bark, 0xffff =
+#       unchanged; x2 bite ms), 0x86000007 = pet.
+edit(
+    "osfmk/arm64/start.s",
+    [
+        (
+            "gunyah wdt raise at entry",
+            "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\n\t// Unlock the core for debugging\n",
+            "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n"
+            "#if defined(NEGRONI)\n"
+            "\t/* Gunyah virtual watchdog: raise the bite time immediately.  This OEM\n"
+            "\t * firmware arms a ~23 s VM watchdog that Android pets via gh_virt_wdt;\n"
+            "\t * SMC 0x86000008 sets it (x1 bark 0xffff = unchanged, x2 bite ms). */\n"
+            "\tmovz\tx0, #0x0008\n"
+            "\tmovk\tx0, #0x8600, lsl #16\n"
+            "\tmov\tw1, #0xffff\n"
+            "\tmovz\tx2, #0x27c0\n"
+            "\tmovk\tx2, #0x0009, lsl #16\t\t/* 600000 ms */\n"
+            "\tsmc\t#0\n"
+            "#endif\n"
+            "\n\t// Unlock the core for debugging\n",
+        ),
+    ],
+)
+
+# 12 -- keep petting it from a kernel thread once the scheduler runs.
+edit(
+    "osfmk/prng/prng_random.c",
+    [
+        (
+            "gunyah wdt petter",
+            "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n",
+            "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n"
+            "\t/* Pet the Gunyah VM watchdog (Android's gh_virt_wdt does the same). */\n"
+            "\t{\n"
+            "\t\tthread_t wdt_thread;\n"
+            "\t\tif (kernel_thread_start(&negroni_wdt_pet_thread, NULL, &wdt_thread) == KERN_SUCCESS) {\n"
+            "\t\t\tthread_deallocate(wdt_thread);\n"
+            "\t\t}\n"
+            "\t}\n",
+        ),
+    ],
+)
+
+# The petter itself goes before the startup block (in the NEGRONI C block).
+edit(
+    "osfmk/prng/prng_random.c",
+    [
+        (
+            "gunyah wdt petter body",
+            "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n",
+            "/* Gunyah VM watchdog pet: SMC 0x86000007, args zero (uke UniXNU port). */\n"
+            "static uint64_t\n"
+            "negroni_wdt_smc(uint64_t id, uint64_t a1, uint64_t a2)\n"
+            "{\n"
+            "\tregister uint64_t x0 __asm__(\"x0\") = id;\n"
+            "\tregister uint64_t x1 __asm__(\"x1\") = a1;\n"
+            "\tregister uint64_t x2 __asm__(\"x2\") = a2;\n"
+            "\t__asm__ volatile(\"smc #0\"\n"
+            "\t    : \"+r\"(x0)\n"
+            "\t    : \"r\"(x1), \"r\"(x2)\n"
+            "\t    : \"x3\", \"x4\", \"x5\", \"x6\", \"x7\", \"x8\", \"x9\", \"x10\",\n"
+            "\t      \"x11\", \"x12\", \"x13\", \"x14\", \"x15\", \"x16\", \"x17\", \"memory\");\n"
+            "\treturn x0;\n"
+            "}\n"
+            "\n"
+            "static void\n"
+            "negroni_wdt_pet_thread(void *arg __unused, wait_result_t wr __unused)\n"
+            "{\n"
+            "\tfor (;;) {\n"
+            "\t\t(void)negroni_wdt_smc(0x86000007ULL, 0, 0);\n"
+            "\t\tIOSleep(1000);\n"
+            "\t}\n"
+            "}\n"
+            "\n"
+            "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n",
         ),
     ],
 )
