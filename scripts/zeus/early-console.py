@@ -434,4 +434,24 @@ edit(
     ],
 )
 
+# 10 -- the undefined-instruction panic prints only pc/instr.  When a valid
+#       A64 word is reported undefined, the CPU is almost certainly in AArch32
+#       (nRW=0) or Illegal (IL=1) state after a bad exception return; the saved
+#       CPSR decides it.  Print cpsr/sp/lr/x8 with the panic.
+edit(
+    "osfmk/arm64/sleh.c",
+    [
+        (
+            "undef panic context",
+            '\t\t\tpanic("Undefined kernel instruction: pc=%p instr=%x", (void*)get_saved_state_pc(state), instr);',
+            '\t\t\tpanic("Undefined kernel instruction: pc=%p instr=%x cpsr=%x sp=%p lr=%p x8=%p",\n'
+            '\t\t\t    (void*)get_saved_state_pc(state), instr,\n'
+            '\t\t\t    (unsigned int)get_saved_state_cpsr(state),\n'
+            '\t\t\t    (void*)get_saved_state_sp(state),\n'
+            '\t\t\t    (void*)get_saved_state_lr(state),\n'
+            '\t\t\t    (void*)get_saved_state_reg(state, 8));',
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
