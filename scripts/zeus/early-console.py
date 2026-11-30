@@ -208,4 +208,164 @@ edit(
     ],
 )
 
+# 8 -- register the kernel PRNG without the corecrypto kext (port of slop
+#      0013/0014 to 12377; the series skips them as incompatible).  On Apple,
+#      the corecrypto kext calls register_and_init_prng(); this port has no
+#      such kext, so prng_ctx/prng_funcs stay NULL and the first read_random()
+#      (commpage_populate during vm_commpage_init) takes a NULL function
+#      pointer: pc=0 instruction abort, 2026-11-30.  The built-in HMAC-SHA256
+#      DRBG (the same one early_random uses) is registered instead, from
+#      STARTUP(EARLY_BOOT) which runs before vm_commpage_init.
+NEGRONI_PRNG = r'''#if defined(NEGRONI)
+/*
+ * The corecrypto kext normally installs the kernel PRNG. NEGRONI has no such
+ * kext: use the built-in HMAC-SHA256 DRBG, just as early_random does. A
+ * single mutex serializes generation and reseeding across all CPUs. This
+ * favors a small, auditable bring-up implementation over per-CPU scaling.
+ * This registers only the PRNG, not the unrelated g_crypto_funcs table.
+ */
+#include <kern/startup.h>
+
+static LCK_GRP_DECLARE(negroni_prng_group, "negroni-prng");
+static LCK_MTX_DECLARE(negroni_prng_lock, &negroni_prng_group);
+static struct cckprng_ctx negroni_prng_ctx;
+static const struct ccdrbg_nisthmac_custom negroni_prng_custom = {
+	.di = &ccsha256_ltc_di,
+	.strictFIPS = 0,
+};
+static cckprng_getentropy negroni_getentropy;
+static void *negroni_getentropy_arg;
+static unsigned negroni_max_ngens;
+static bool negroni_generators[MAX_CPUS];
+
+static struct ccdrbg_state *
+negroni_prng_state(struct cckprng_ctx *ctx)
+{
+	return (struct ccdrbg_state *)ctx->drbg_state;
+}
+
+static void
+negroni_prng_check(int status)
+{
+	if (status != CCDRBG_STATUS_OK) {
+		panic("NEGRONI HMAC DRBG error %d", status);
+	}
+}
+
+static void
+negroni_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned max_ngens,
+    size_t seed_nbytes, const void *seed, size_t nonce_nbytes, const void *nonce,
+    cckprng_getentropy getentropy, void *getentropy_arg)
+{
+	assert(max_ngens > 0 && max_ngens <= MAX_CPUS);
+	ccdrbg_factory_nisthmac(&ctx->drbg_info, &negroni_prng_custom);
+	assert(ctx->drbg_info.size <= sizeof(ctx->drbg_state));
+	const char ps[] = "xnu negroni kernel random";
+	negroni_prng_check(ccdrbg_init(&ctx->drbg_info, negroni_prng_state(ctx),
+	    seed_nbytes, seed, nonce_nbytes, nonce, sizeof(ps) - 1, ps));
+	negroni_getentropy = getentropy;
+	negroni_getentropy_arg = getentropy_arg;
+	negroni_max_ngens = max_ngens;
+}
+
+static void
+negroni_prng_init(struct cckprng_ctx *ctx, size_t seed_nbytes, const void *seed,
+    size_t nonce_nbytes, const void *nonce, cckprng_getentropy getentropy,
+    void *getentropy_arg)
+{
+	negroni_prng_init_with_getentropy(ctx, MAX_CPUS, seed_nbytes, seed,
+	    nonce_nbytes, nonce, getentropy, getentropy_arg);
+}
+
+static void
+negroni_prng_initgen(__unused struct cckprng_ctx *ctx, unsigned gen_idx)
+{
+	lck_mtx_lock(&negroni_prng_lock);
+	assert(gen_idx < negroni_max_ngens);
+	assert(!negroni_generators[gen_idx]);
+	negroni_generators[gen_idx] = true;
+	lck_mtx_unlock(&negroni_prng_lock);
+}
+
+static void
+negroni_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
+{
+	lck_mtx_lock(&negroni_prng_lock);
+	negroni_prng_check(ccdrbg_reseed(&ctx->drbg_info, negroni_prng_state(ctx),
+	    nbytes, seed, 0, NULL));
+	lck_mtx_unlock(&negroni_prng_lock);
+}
+
+static void
+negroni_prng_refresh(struct cckprng_ctx *ctx)
+{
+	/* The entropy callback also uses try-lock; refresh must not wait. */
+	if (!lck_mtx_try_lock(&negroni_prng_lock)) {
+		return;
+	}
+	uint8_t entropy[CCKPRNG_ENTROPY_SIZE];
+	size_t nbytes = sizeof(entropy);
+	int32_t nsamples = negroni_getentropy(&nbytes, entropy, negroni_getentropy_arg);
+	if (nsamples < 0) {
+		panic("NEGRONI PRNG entropy health test failed");
+	}
+	if (nsamples >= 256) {
+		assert(nbytes >= SEED_SIZE && nbytes <= sizeof(entropy));
+		negroni_prng_check(ccdrbg_reseed(&ctx->drbg_info, negroni_prng_state(ctx),
+		    nbytes, entropy, 0, NULL));
+	}
+	cc_clear(sizeof(entropy), entropy);
+	lck_mtx_unlock(&negroni_prng_lock);
+}
+
+static void
+negroni_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx,
+    size_t nbytes, void *out)
+{
+	assert(nbytes <= CCKPRNG_GENERATE_MAX_NBYTES);
+	lck_mtx_lock(&negroni_prng_lock);
+	assert(gen_idx < negroni_max_ngens && negroni_generators[gen_idx]);
+	negroni_prng_check(ccdrbg_generate(&ctx->drbg_info, negroni_prng_state(ctx),
+	    nbytes, out, 0, NULL));
+	lck_mtx_unlock(&negroni_prng_lock);
+}
+
+__startup_func
+static void
+negroni_prng_startup(void)
+{
+	/* Ensure the boot seed exists before registration erases the early DRBG. */
+	(void)early_random();
+	const struct cckprng_funcs funcs = {
+		.init = negroni_prng_init,
+		.initgen = negroni_prng_initgen,
+		.reseed = negroni_prng_reseed,
+		.refresh = negroni_prng_refresh,
+		.generate = negroni_prng_generate,
+		.init_with_getentropy = negroni_prng_init_with_getentropy,
+	};
+	register_and_init_prng(&negroni_prng_ctx, &funcs);
+	kprintf("NEGRONI PRNG: HMAC-SHA256 registered\n");
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, negroni_prng_startup);
+#endif /* NEGRONI */
+
+'''
+edit(
+    "osfmk/prng/prng_random.c",
+    [
+        (
+            "negroni prng registration",
+            "} erandom = {.drbg_custom = {\n"
+            "\t\t     .di         = &ccsha256_ltc_di,\n"
+            "\t\t     .strictFIPS = 0,\n"
+            "\t     }};\n",
+            "} erandom = {.drbg_custom = {\n"
+            "\t\t     .di         = &ccsha256_ltc_di,\n"
+            "\t\t     .strictFIPS = 0,\n"
+            "\t     }};\n\n" + NEGRONI_PRNG,
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
