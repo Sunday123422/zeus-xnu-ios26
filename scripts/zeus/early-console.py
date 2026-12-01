@@ -236,8 +236,9 @@ NEGRONI_PRNG = r"""#if defined(NEGRONI)
  */
 #include <kern/startup.h>
 #include <kern/thread.h>
-#include <kern/clock.h>
 #include <libkern/crypto/register_crypto.h>
+
+extern void IOSleep(int);
 
 extern void read_random(void *buffer, unsigned int numBytes);
 
