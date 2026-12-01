@@ -469,20 +469,25 @@ edit(
     [
         (
             "gunyah wdt raise at entry",
-            "\tmov\t\tx20, x0\n\tmov\t\tx21, #0\n\n#if defined(NEGRONI)\n",
-            "\tmov\t\tx20, x0\n\tmov\t\tx21, #0\n\n#if defined(NEGRONI)\n"
-            "\t/* Gunyah virtual watchdog: raise the bite time before anything slow.\n"
+            "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n\tZEUS_BAND 5\n\n\t// Unlock the core for debugging\n",
+            "\t.globl EXT(start_first_cpu)\nLEXT(start_first_cpu)\n"
+            "#if defined(NEGRONI)\n"
+            "\t/* Gunyah virtual watchdog: raise the bite time before anything else.\n"
             "\t * This OEM firmware arms a ~23 s VM watchdog that Android pets via\n"
             "\t * gh_virt_wdt; SMC 0x86000008 sets it (x1 bark 0xffff = unchanged,\n"
-            "\t * x2 bite ms).  x0 (boot args) is already saved in x20 above. */\n"
+            "\t * x2 bite ms).  x0 (boot args) is preserved in x19: SMCCC says the\n"
+            "\t * call may clobber x0-x17 and preserves x19-x29. */\n"
+            "\tmov\tx19, x0\n"
             "\tmovz\tx0, #0x0008\n"
             "\tmovk\tx0, #0x8600, lsl #16\n"
             "\tmov\tw1, #0xffff\n"
             "\tmovz\tx2, #0x27c0\n"
             "\tmovk\tx2, #0x0009, lsl #16\t\t/* 600000 ms */\n"
             "\tsmc\t#0\n"
+            "\tmov\tx0, x19\n"
             "#endif\n"
-            "\n#if defined(NEGRONI)\n",
+            "\tZEUS_BAND 5\n"
+            "\n\t// Unlock the core for debugging\n",
         ),
     ],
 )
