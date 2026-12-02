@@ -705,4 +705,40 @@ edit(
     ],
 )
 
+# 14 -- stage-1 xnu has no pthread kext, and the slop 0019 builtin-pthread
+#        stage is still open for xnu-12377, so bsd_init's pthread_init()
+#        hits the NULL function table and panics.  Make the three shims that
+#        run before userland tolerate a missing kext; the userland-facing
+#        psynch/bsdthread shims keep their normal behaviour for the stage-2
+#        kernelcache boot.
+edit(
+    "bsd/pthread/pthread_shims.c",
+    [
+        (
+            "pthread stub init",
+            '\t\tpanic("pthread kernel extension not loaded (function table is NULL).");\n'
+            "\t}\n"
+            "\tpthread_functions->pthread_init();\n",
+            '\t\tprintf("zeus: pthread kext missing; pthread_init stubbed\\n");\n'
+            "\t\treturn;\n"
+            "\t}\n"
+            "\tpthread_functions->pthread_init();\n",
+        ),
+        (
+            "pthread stub hashinit",
+            "void\npth_proc_hashinit(proc_t p)\n{\n\tpthread_functions->pth_proc_hashinit(p);\n}\n",
+            "void\npth_proc_hashinit(proc_t p)\n{\n"
+            "\tif (pthread_functions == NULL) {\n\t\treturn;\n\t}\n"
+            "\tpthread_functions->pth_proc_hashinit(p);\n}\n",
+        ),
+        (
+            "pthread stub hashdelete",
+            "void\npth_proc_hashdelete(proc_t p)\n{\n\tpthread_functions->pth_proc_hashdelete(p);\n}\n",
+            "void\npth_proc_hashdelete(proc_t p)\n{\n"
+            "\tif (pthread_functions == NULL) {\n\t\treturn;\n\t}\n"
+            "\tpthread_functions->pth_proc_hashdelete(p);\n}\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
