@@ -711,18 +711,61 @@ edit(
 #        run before userland tolerate a missing kext; the userland-facing
 #        psynch/bsdthread shims keep their normal behaviour for the stage-2
 #        kernelcache boot.
+#        bsd_init is also the reliable point to arm the self-reset timer:
+#        a boot that hangs or panics later returns to Android on its own
+#        (zeusreboot=<seconds>, default 180, 0 disables).
 edit(
     "bsd/pthread/pthread_shims.c",
     [
+        (
+            "pthread selfreset helper",
+            "void\npthread_init(void)\n{\n",
+            "/* zeus: reset the VM after zeusreboot seconds (default 180, 0 = off)\n"
+            " * so a stuck boot returns to Android without a physical power\n"
+            " * cycle.  PSCI SYSTEM_RESET is what Android's reboot uses. */\n"
+            "extern int PE_parse_boot_argn(const char *, void *, int);\n"
+            "extern void IOSleep(unsigned int);\n"
+            "\n"
+            "static void\n"
+            "zeus_selfreset_thread(void *arg __unused, wait_result_t wr __unused)\n"
+            "{\n"
+            "\tint secs = 180;\n"
+            "\n"
+            '\tPE_parse_boot_argn("zeusreboot", &secs, sizeof(secs));\n'
+            "\tif (secs <= 0) {\n"
+            "\t\tthread_terminate(current_thread());\n"
+            "\t}\n"
+            "\tIOSleep((unsigned)secs * 1000u);\n"
+            "\t__asm__ volatile(\"mov\\tx0, #0x0009\\n\\tmovk\\tx0, #0x8400, lsl #16\\n\\tsmc\\t#0\"\n"
+            "\t    ::: \"x0\", \"x1\", \"x2\", \"x3\", \"memory\");\n"
+            "\tfor (;;) {\n"
+            "\t\t__asm__ volatile(\"\" ::: \"memory\");\n"
+            "\t}\n"
+            "}\n"
+            "\n"
+            "static void\n"
+            "zeus_selfreset_start(void)\n"
+            "{\n"
+            "\tthread_t th;\n"
+            "\n"
+            "\tif (kernel_thread_start(&zeus_selfreset_thread, NULL, &th) == KERN_SUCCESS) {\n"
+            "\t\tthread_deallocate(th);\n"
+            "\t}\n"
+            "}\n"
+            "\n"
+            "void\npthread_init(void)\n{\n",
+        ),
         (
             "pthread stub init",
             '\t\tpanic("pthread kernel extension not loaded (function table is NULL).");\n'
             "\t}\n"
             "\tpthread_functions->pthread_init();\n",
             '\t\tprintf("zeus: pthread kext missing; pthread_init stubbed\\n");\n'
+            "\t\tzeus_selfreset_start();\n"
             "\t\treturn;\n"
             "\t}\n"
-            "\tpthread_functions->pthread_init();\n",
+            "\tpthread_functions->pthread_init();\n"
+            "\tzeus_selfreset_start();\n",
         ),
         (
             "pthread stub hashinit",
