@@ -691,10 +691,16 @@ edit(
             "cpus clamp loop",
             "\tfor (unsigned int i = 0; i < topology->num_cpus; i++) {\n"
             "\t\tNegroniCPU *cpu = __atomic_load_n(&negroni_cpus[i], __ATOMIC_ACQUIRE);\n"
-            "\t\tkern_return_t kr = processor_start(cpu->machProcessor);\n",
+            "\t\tkern_return_t kr = processor_start(cpu->machProcessor);\n"
+            "\t\tif (kr != KERN_SUCCESS) {\n"
+            '\t\t\tpanic("NEGRONI CPU: cpu=%u processor_start failed: %d", i, kr);\n'
+            "\t\t}\n"
+            "\t\t/* processor_start() is asynchronous for secondaries in this XNU. */\n",
             "\tfor (unsigned int i = 0; i < ncpu; i++) {\n"
             "\t\tNegroniCPU *cpu = __atomic_load_n(&negroni_cpus[i], __ATOMIC_ACQUIRE);\n"
-            "\t\tkern_return_t kr = processor_start(cpu->machProcessor);\n",
+            "\t\t/* xnu-12377 boots every CPU inside ml_processor_register; the\n"
+            "\t\t * legacy processor_start() KPI is a no-op that always returns\n"
+            "\t\t * KERN_FAILURE, so only wait for each CPU to report in. */\n",
         ),
     ],
 )
