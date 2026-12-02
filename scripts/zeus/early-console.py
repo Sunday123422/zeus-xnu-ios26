@@ -56,6 +56,28 @@ edit(
     ],
 )
 
+# 1b -- export the (possibly relocated) framebuffer pointer: the watchdog
+#       petter draws a heartbeat into the bottom strip the console never
+#       touches, and it must use arm_vm_init's relocated VA, not 0xb8000000.
+edit(
+    "osfmk/arm64/negroni_early.c",
+    [
+        (
+            "fb pointer export",
+            'static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0xb8000000;   /* Mu GOP framebuffer ("Display Reserved") */\n',
+            'static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0xb8000000;   /* Mu GOP framebuffer ("Display Reserved") */\n'
+            "\n"
+            "/* zeus: the watchdog petter draws its heartbeat through this, so\n"
+            " * the relocation done by negroni_early_relocate() is honoured. */\n"
+            "volatile uint32_t *\n"
+            "negroni_early_fb(void)\n"
+            "{\n"
+            "\treturn early_fb;\n"
+            "}\n",
+        ),
+    ],
+)
+
 # 2 -- stage 0 band, painted straight into the framebuffer with no stack
 edit(
     "osfmk/arm64/start.s",
@@ -568,7 +590,30 @@ edit(
         (
             "gunyah wdt petter body",
             "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n",
-            "/* Gunyah VM watchdog pet: SMC 0x86000007, args zero (uke UniXNU port). */\n"
+            "/* Gunyah VM watchdog: SET_TIME/PET/CONTROL/STATUS (gh_virt_wdt). */\n"
+            "extern volatile uint32_t *negroni_early_fb(void);\n"
+            "\n"
+            "static void\n"
+            "negroni_wdt_heartbeat(unsigned int n)\n"
+            "{\n"
+            "\tvolatile uint32_t *fb = negroni_early_fb();\n"
+            "\tunsigned int x0 = 1020u + (n % 9u) * 46u;\n"
+            "\tunsigned int y, x;\n"
+            "\n"
+            "\tif (fb == NULL) {\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\t/* Bottom strip: rows past the console text area, right of the\n"
+            "\t * stage bars; the console never clears this region. */\n"
+            "\tfor (y = 3172u; y < 3200u; y++) {\n"
+            "\t\tvolatile uint32_t *line = fb + y * 1440u;\n"
+            "\t\tfor (x = x0; x < x0 + 40u; x++) {\n"
+            "\t\t\tline[x] = 0xffffffffu;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\t__asm__ volatile(\"dsb sy\" ::: \"memory\");\n"
+            "}\n"
+            "\n"
             "static uint64_t\n"
             "negroni_wdt_smc(uint64_t id, uint64_t a1, uint64_t a2)\n"
             "{\n"
@@ -612,6 +657,7 @@ edit(
             "\t\t * a2 = ms since the last pet, a1 bit31 = expired.  The log\n"
             "\t\t * line doubles as the heartbeat proving this thread runs. */\n"
             "\t\tuint64_t r1 = 0, r2 = 0, r3 = 0, r0;\n"
+            "\t\tnegroni_wdt_heartbeat(n);\n"
             "\t\t(void)negroni_wdt_smc(0x86000008ULL, 11000, 14000);\n"
             "\t\t(void)negroni_wdt_smc(0x86000007ULL, 0, 0);\n"
             "\t\tif ((n % 5u) == 0u) {\n"
