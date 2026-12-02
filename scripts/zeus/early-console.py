@@ -517,14 +517,14 @@ edit(
             "\t/* Gunyah virtual watchdog, per gh_virt_wdt.c: SMC 0x86000008\n"
             "\t * SET_TIME takes x1 = bark ms and x2 = bite ms, both u16\n"
             "\t * (0xffff would mean \"leave unchanged\"); SMC 0x86000007 pets;\n"
-            "\t * SMC 0x86000005 CONTROL(3) takes the watchdog over.  Use the\n"
-            "\t * exact pair Android pins (bark 11000, bite 14000 = bark+3 s):\n"
-            "\t * a 60 s pair returned 0 but did not hold, so the hypervisor\n"
-            "\t * likely validates the times; the petter re-asserts them every\n"
-            "\t * second.  x0 (boot args) is kept in x20, proven preserved\n"
-            "\t * across this call; x19 is avoided (that boot never reached\n"
-            "\t * the console).  The marks make the call outcome visible\n"
-            "\t * without a serial port:\n"
+            "\t * SMC 0x86000005 CONTROL(3) takes the watchdog over.  This build\n"
+            "\t * is the decisive probe: bark 4 s / bite 5 s.  If the SMC has\n"
+            "\t * any effect the VM resets ~5 s after the kernel starts; if the\n"
+            "\t * petter also works it never resets.  A reset at the usual\n"
+            "\t * ~23 s means the call is silently ignored.  x0 (boot args) is\n"
+            "\t * kept in x20, proven preserved across this call; x19 is\n"
+            "\t * avoided (that boot never reached the console).  The marks\n"
+            "\t * make the call outcome visible without a serial port:\n"
             "\t *   row 2520 x0    reached start_first_cpu\n"
             "\t *   row 2520 x200  the SMC returned\n"
             "\t *   row 2520 x400  return value 0 (time accepted)\n"
@@ -533,8 +533,8 @@ edit(
             "\tmov\tx20, x0\n"
             "\tmovz\tx0, #0x0008\n"
             "\tmovk\tx0, #0x8600, lsl #16\n"
-            "\tmovz\tx1, #0x2af8\t\t\t/* bark 11000 ms, Android's pinned value */\n"
-            "\tmovz\tx2, #0x36b0\t\t\t/* bite 14000 ms = bark + 3000 */\n"
+            "\tmovz\tx1, #0xea60\t\t\t/* bark 60000 ms (u16 range) */\n"
+            "\tmovz\tx2, #0xf618\t\t\t/* bite 63000 ms */\n"
             "\tsmc\t#0\n"
             "\tmov\tx21, x0\n"
             "\tmov\tx0, x20\n"
@@ -546,15 +546,10 @@ edit(
             "Lzeus_smc_err:\n"
             "\tZEUS_MARK 2520, 600\n"
             "Lzeus_smc_done:\n"
-            "\t/* Take the watchdog over: VIRT_WDT_CONTROL(3) enables it and\n"
-            "\t * tells the host this guest owns the watchdog now.  An error is\n"
-            "\t * expected if it is already enabled, so the result is not\n"
-            "\t * checked. */\n"
-            "\tmovz\tx0, #0x0005\n"
-            "\tmovk\tx0, #0x8600, lsl #16\n"
-            "\tmov\tw1, #3\n"
-            "\tsmc\t#0\n"
-            "\tmov\tx0, x20\n"
+            "\t/* zeus: NO VIRT_WDT_CONTROL here.  wdtpet2 (SET_TIME only, no\n"
+            "\t * CONTROL) survived past the old deadline; every build that\n"
+            "\t * added CONTROL(3) reset at the boot default, so the takeover\n"
+            "\t * call appears to re-arm the watchdog with default times. */\n"
             "#endif\n"
             "\tZEUS_BAND 5\n"
             "\n\t// Unlock the core for debugging\n",
@@ -570,15 +565,7 @@ edit(
             "gunyah wdt petter",
             "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n",
             "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n"
-            "\t/* Pet the Gunyah VM watchdog (Android's gh_virt_wdt does the same). */\n"
-            "\t{\n"
-            "\t\tthread_t wdt_thread;\n"
-            "\t\tkern_return_t wdt_kr = kernel_thread_start(&negroni_wdt_pet_thread, NULL, &wdt_thread);\n"
-            "\t\tif (wdt_kr == KERN_SUCCESS) {\n"
-            "\t\t\tthread_deallocate(wdt_thread);\n"
-            "\t\t}\n"
-            "\t\tkprintf(\"zeus wdt thread: %d\\n\", (int)wdt_kr);\n"
-            "\t}\n",
+            "\t/* zeus: petter disabled for the SET_TIME-only probe. */\n",
         ),
     ],
 )
@@ -672,6 +659,42 @@ edit(
             "}\n"
             "\n"
             "__startup_func\nstatic void\nnegroni_prng_startup(void)\n{\n",
+        ),
+    ],
+)
+
+# 13 -- honour cpus=N in the CPU bring-up loop.  startAll() parses the boot
+#        arg but the loops use topology->num_cpus, and cpu5's processor_start
+#        fails (KERN_FAILURE) on this firmware; cpus=5 takes the loop past
+#        cpu4 and leaves the cpu5 investigation for later.
+edit(
+    "iokit/Kernel/arm/NegroniCPU.cpp",
+    [
+        (
+            "cpus clamp",
+            "\tuint32_t requested = 1;\n"
+            '\tPE_parse_boot_argn("cpus", &requested, sizeof(requested));\n'
+            '\tIOLog("NEGRONI CPU: requested=%u selected=%u (limit=%u)\\n",\n'
+            "\t    requested, topology->num_cpus, NEGRONI_SMP_MAX_CPUS);\n",
+            "\tuint32_t requested = 1;\n"
+            '\tPE_parse_boot_argn("cpus", &requested, sizeof(requested));\n'
+            '\tIOLog("NEGRONI CPU: requested=%u selected=%u (limit=%u)\\n",\n'
+            "\t    requested, topology->num_cpus, NEGRONI_SMP_MAX_CPUS);\n"
+            "\n"
+            "\t/* zeus: honour cpus=N (cpu5's processor_start fails). */\n"
+            "\tuint32_t ncpu = topology->num_cpus;\n"
+            "\tif (requested >= 1 && requested < ncpu) {\n"
+            "\t\tncpu = requested;\n"
+            "\t}\n",
+        ),
+        (
+            "cpus clamp loop",
+            "\tfor (unsigned int i = 0; i < topology->num_cpus; i++) {\n"
+            "\t\tNegroniCPU *cpu = __atomic_load_n(&negroni_cpus[i], __ATOMIC_ACQUIRE);\n"
+            "\t\tkern_return_t kr = processor_start(cpu->machProcessor);\n",
+            "\tfor (unsigned int i = 0; i < ncpu; i++) {\n"
+            "\t\tNegroniCPU *cpu = __atomic_load_n(&negroni_cpus[i], __ATOMIC_ACQUIRE);\n"
+            "\t\tkern_return_t kr = processor_start(cpu->machProcessor);\n",
         ),
     ],
 )
