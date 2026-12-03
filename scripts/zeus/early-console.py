@@ -882,4 +882,37 @@ edit(
     ],
 )
 
+
+# 18 -- RELEASE xnu rejects static executables (no MH_DYLDLINK) outright.
+#        That is the policy for a real launchd, but the stage-1 bring-up root
+#        has no dyld yet, so the test init is a static LC_UNIXTHREAD Mach-O.
+#        Allow it with the zeusstatic=1 boot-arg (checked per exec; without
+#        the argument the RELEASE rule is unchanged).
+edit(
+    "bsd/kern/mach_loader.c",
+    [
+        (
+            "zeus static exec",
+            "\t\t} else {\n"
+            "\t\t\t/* Check properties of static executables (disallowed except for development) */\n"
+            "#if !(DEVELOPMENT || DEBUG)\n"
+            "\t\t\treturn LOAD_FAILURE;\n"
+            "#endif\n"
+            "\t\t}\n",
+            "\t\t} else {\n"
+            "\t\t\t/* Check properties of static executables (disallowed except for development) */\n"
+            "#if !(DEVELOPMENT || DEBUG)\n"
+            "\t\t\t/* zeus: a static bring-up binary (no dyld on the HFS root yet) is allowed\n"
+            "\t\t\t * with zeusstatic=1; the default stays the RELEASE rule. */\n"
+            "\t\t\tint zeus_static = 0;\n"
+            "\t\t\tPE_parse_boot_argn(\"zeusstatic\", &zeus_static, sizeof(zeus_static));\n"
+            "\t\t\tif (!zeus_static) {\n"
+            "\t\t\t\treturn LOAD_FAILURE;\n"
+            "\t\t\t}\n"
+            "#endif\n"
+            "\t\t}\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
