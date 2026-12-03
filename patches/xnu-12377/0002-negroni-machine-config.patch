@@ -307,6 +307,22 @@ index f4d148b..a142835 100644
  #elif defined (VMAPPLE)
  
  /* I-Cache. */
+@@ -731,7 +739,14 @@
+ #endif
+ 
+ #if   HAS_APPLE_PAC
++#if defined(NEGRONI_ARM64E) && NEGRONI_ARM64E
++/* NEGRONI stage 2: architected auth is a no-op (see format notes in patch 0005); keep
++ * SCTLR_EL1 EnIA/EnIB/EnDA/EnDB clear so the pre-applied unsigned chained-fixup
++ * pointers are used as they are (mkpayload does not re-sign PAC). */
++#define SCTLR_PAC_KEYS_DEFAULT  0
++#else
+ #define SCTLR_PAC_KEYS_DEFAULT  SCTLR_PAC_KEYS_ENABLED
++#endif
+ #else /* !HAS_APPLE_PAC */
+ #define SCTLR_PAC_KEYS_DEFAULT  0
+ #endif
+
 diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
 index 75938b5..c3fe465 100644
 --- a/pexpert/pexpert/arm64/Makefile

@@ -958,4 +958,97 @@ edit(
     ],
 )
 
+# 22 -- the static init is rejected by load_machfile before parse_machfile
+#        prints anything; print the file sizes at the entry, at the size check
+#        that can reject it, and right before the parse pass loop.
+edit(
+    "bsd/kern/mach_loader.c",
+    [
+        (
+            "zeus load in",
+            "\tif (os_add_overflow(file_offset, macho_size, &total_size) ||\n"
+            "\t    total_size > file_size) {\n"
+            "\t\treturn LOAD_BADMACHO;\n"
+            "\t}\n",
+            "\tprintf(\"zeus: load_machfile in off=%lld size=%lld file=%lld\\n\", (long long)file_offset, (long long)macho_size, (long long)file_size);\n"
+            "\tif (os_add_overflow(file_offset, macho_size, &total_size) ||\n"
+            "\t    total_size > file_size) {\n"
+            "\t\tprintf(\"zeus: load_machfile size check failed total=%lld file=%lld\\n\", (long long)total_size, (long long)file_size);\n"
+            "\t\treturn LOAD_BADMACHO;\n"
+            "\t}\n",
+        ),
+        (
+            "zeus parse start",
+            "\tfor (pass = 0; pass <= 3; pass++) {\n",
+            "\tprintf(\"zeus: parse start cmds=%u macho=%lld\\n\", (unsigned)cmds_size, (long long)macho_size);\n"
+            "\tfor (pass = 0; pass <= 3; pass++) {\n",
+        ),
+    ],
+)
+
+
+# 23 -- trace every load command with the running return code (all passes but
+#        0), and the return code at the end of each pass. The last printed
+#        command is where the parse goes wrong.
+edit(
+    "bsd/kern/mach_loader.c",
+    [
+        (
+            "zeus pass trace",
+            "\t\t\tif (ret != LOAD_SUCCESS) {\n"
+            "\t\t\t\tprintf(\"zeus: parse fail pass=%d cmd=%x ret=%d\\n\", pass, lcp->cmd, ret);\n",
+            "\t\t\tif (pass != 0) {\n"
+            "\t\t\t\tprintf(\"zeus: pass%d cmd=%x ret=%d\\n\", pass, lcp->cmd, ret);\n"
+            "\t\t\t}\n"
+            "\t\t\tif (ret != LOAD_SUCCESS) {\n"
+            "\t\t\t\tprintf(\"zeus: parse fail pass=%d cmd=%x ret=%d\\n\", pass, lcp->cmd, ret);\n",
+        ),
+        (
+            "zeus pass end",
+            "\t\tif (ret != LOAD_SUCCESS) {\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\n"
+            "\tprintf(\"zeus: parse end",
+            "\t\tif (pass != 0) {\n"
+            "\t\t\tprintf(\"zeus: pass%d end ret=%d\\n\", pass, ret);\n"
+            "\t\t}\n"
+            "\t\tif (ret != LOAD_SUCCESS) {\n"
+            "\t\t\tbreak;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\n"
+            "\tprintf(\"zeus: parse end",
+        ),
+    ],
+)
+
+# 24 -- why is the HFS root read-only? print the rootrw boot-arg result and the
+#        mount flags the kernel hands to HFS, and the flags HFS sees at mount.
+edit(
+    "bsd/vfs/vfs_subr.c",
+    [
+        (
+            "zeus rootrw",
+            "\t\t{\n\t\t\tuint32_t rootrw = 0;\n\t\t\tif (PE_parse_boot_argn(\"rootrw\", &rootrw, sizeof(rootrw)) && rootrw) {\n\t\t\t\tmp->mnt_flag &= ~MNT_RDONLY;\n\t\t\t}\n\t\t}\n",
+            "\t\t{\n\t\t\tuint32_t rootrw = 0;\n\t\t\tif (PE_parse_boot_argn(\"rootrw\", &rootrw, sizeof(rootrw)) && rootrw) {\n\t\t\t\tmp->mnt_flag &= ~MNT_RDONLY;\n\t\t\t}\n\t\t\tprintf(\"zeus: rootrw=%u mnt_flag=%x\\n\", rootrw, mp->mnt_flag);\n\t\t}\n",
+        ),
+    ],
+)
+
+# 25 -- mount flags HFS sees: MNT_RDONLY (1) / MNT_ROOTFS (4000).
+edit(
+    "bsd/negroni_hfs/core/hfs_vfsops.c",
+    [
+        (
+            "zeus hfs flags",
+            "\tu_int32_t cmdflags;\n",
+            "\tu_int32_t cmdflags;\n"
+            "\n"
+            "\tprintf(\"zeus: hfs_mount flags=%x\\n\", vfs_flags(mp));\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
