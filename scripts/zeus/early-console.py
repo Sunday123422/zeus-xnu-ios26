@@ -815,4 +815,36 @@ edit(
     ],
 )
 
+# 16 -- the system freezes ~23 s after start with no panic (the boot log's
+#        last flush is at 23.3 s and even the flush thread stops): the Gunyah
+#        watchdog bark arrives as SPI 32 (Android DT /hypervisor/qcom,gh-watchdog
+#        interrupts = <0 0 1>) with no guest handler and re-asserts as a
+#        level interrupt, starving every CPU.  Mask all SPIs at GIC init;
+#        drivers re-enable their own through negroni_spi_register().
+edit(
+    "pexpert/arm/pe_fiq.c",
+    [
+        (
+            "mask bootloader spis",
+            "\t__builtin_arm_wsr64(\"ICC_IGRPEN1_EL1\", 1);\n"
+            "\t__builtin_arm_isb(ISB_SY);\n"
+            "#else\n",
+            "\t__builtin_arm_wsr64(\"ICC_IGRPEN1_EL1\", 1);\n"
+            "\t__builtin_arm_isb(ISB_SY);\n"
+            "\t/* zeus: the bootloader-enabled SPIs (the Gunyah watchdog\n"
+            "\t * bark is SPI 32) have no guest handler and storm as level\n"
+            "\t * interrupts; the system froze ~23 s in.  Mask them all at\n"
+            "\t * init; negroni_spi_register() re-enables each driver's\n"
+            "\t * own. */\n"
+            "\tfor (uint32_t n = 0; n < 32; n++) {\n"
+            "\t\tgicd_write32(0x180 + 4 * n, 0xffffffffu);\n"
+            "\t}\n"
+            "\twhile (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {\n"
+            "\t\t;\n"
+            "\t}\n"
+            "#else\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
