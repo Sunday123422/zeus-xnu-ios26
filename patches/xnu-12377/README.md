@@ -27,6 +27,7 @@ at once in the build log and in `out/kernel/local-ios26-*/series-report.txt`.
 | `scripts/ios26/patch-rules.py` `RULES` | data rules on the patch text: `sub` (also `multiline`/`regex`), `insert_after`, `drop_hunk`, `drop_file`, `rename_file`, `post_sub` | an API, symbol, include or context line changed in 12377; a file moved; a hunk is not needed |
 | `scripts/ios26/patch-rules.py` `BASE_OWNED` | files that the base owns, with the series patches whose hunks for that file the base already holds (dropped) or that still apply (kept) | the base patch holds the ported change of that file |
 | `scripts/ios26/patch-rules.py` `GLUE_FILES` | build lists (`*/conf/files*`, `*/conf/Makefile.template`): each `+` line goes next to its context line wherever it is in 12377 | automatic |
+| `stage/*.sh` | scripts run (like slop's stage scripts) before the series; today only `0026-stage-hfs-12377.sh`: stages hfs-715.120.4 for 26.5, the pair of xnu-12377 (slop's 0026-stage-hfs.sh pins hfs-627 for 8796) | a staged source must pair with the xnu version |
 | `skip.txt` | one line per patch: `NAME REASON` | 12377 has it (`upstream:`), the base has it (`in 12377 base 000N`), 12377 does not need it (`not needed:`), or it is not ported yet (`open:`) |
 | `parts/NAME` (rule kind `port`) | the 12377 port of one or more files of a patch; the rest of the patch applies as is | only when no text rule can express the change |
 | `replace/NAME` | a full same-name replacement | only when the iOS 16 patch cannot apply at all (none today) |

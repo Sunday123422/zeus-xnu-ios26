@@ -317,6 +317,14 @@ def main():
         res(s.name, "ran" if r.returncode == 0 else "ERROR: stage script failed: " + r.stderr.strip()[-200:])
         step("script " + s.name)
 
+    stage26 = P26 / "stage"
+    if stage26.is_dir():
+        print(f"== 12377 stage scripts ({stage26})")
+        for s in sorted(stage26.glob("*.sh")):
+            r = subprocess.run(["bash", str(s)], cwd=xnu, env=env, capture_output=True, text=True)
+            res(s.name, "ran" if r.returncode == 0 else "ERROR: stage script failed: " + r.stderr.strip()[-200:])
+            step("script " + s.name)
+
     print("== series (slop + patches/xnu)")
     series = [p for p in S.glob("*.patch") if p.name != "0127-negroni-gpu-show.patch"]
     series += list((REPO / "patches" / "xnu").glob("*.patch"))

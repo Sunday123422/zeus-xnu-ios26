@@ -20,7 +20,7 @@
 0200-negroni-no-rtc-wait.patch in 12377 base 0004 (IOStartIOKit.cpp)
 0019-stage-libpthread.sh open: libpthread-514 is the xnu-8796 pair; 12377 needs libpthread-539 and its callback ABI
 0019-negroni-builtin-pthread.patch open: needs the 12377 pthread stage (see 0019-stage-libpthread.sh)
-0026-stage-hfs.sh open: hfs-627 is the xnu-8796 pair; the hfs tag of macos-265 must be staged
+0026-stage-hfs.sh replaced: staged by patches/xnu-12377/stage/0026-stage-hfs-12377.sh (hfs-715.120.4, the 26.5 pair)
 0010-negroni-early-framebuffer-debug.patch in 12377 base 0003 (start.s band, negroni_early.c, arm_vm_init.c)
 0012-negroni-keep-debug-console-after-ttbr0.patch in 12377 base 0003/0004 (negroni_early.c, pe_serial.c)
 0017-negroni-device-tree-virtual-timer-irq.patch in 12377 base 0003 (pe_fiq.c vtimer INTID from the ADT)
@@ -34,7 +34,6 @@
 0008-negroni-fill-closed-lib-gaps-kpc-stub.patch in 12377 base 0001 (machine_routines_nos.c; 12377 has kpc.c, amcc via apple_amcc)
 0013-negroni-kmem-rng-without-corecrypto.patch open: 12377 crypto init differs (corecrypto KPI v14); port UniXNU source corecrypto instead
 0014-negroni-kernel-hmac-prng.patch open: same as 0013 (12377 entropy.c/prng_random.c)
-0026-negroni-builtin-hfs.patch open: needs the 12377 HFS stage (see 0026-stage-hfs.sh)
 0041-negroni-hfs-link-notes.patch open: HFS only (bsd/negroni_hfs); waits for the 12377 HFS stage
 0204-negroni-hfs-clonefile.patch open: HFS only (bsd/negroni_hfs); waits for the 12377 HFS stage
 0363-negroni-boot-line-1024.patch not needed: 12377 BOOT_LINE_LENGTH is already 1024

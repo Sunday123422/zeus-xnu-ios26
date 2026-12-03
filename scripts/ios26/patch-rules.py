@@ -43,14 +43,6 @@ RULES = [
          old=r"^ #if   PMAP_CS_PPL_MONITOR\n \tret = ppl_(\w+)\((.*)\);\n",
          new=r" #if CONFIG_SPTM\n \tret = txm_\1(\2);\n #elif PMAP_CS_PPL_MONITOR\n \tret = ppl_\1(\2);\n",
          why="12377 puts a CONFIG_SPTM (TXM) branch before each PPL trust cache call"),
-    dict(patches=["0035"], kind="sub", multiline=True, file="bsd/kern/bsd_init.c",
-         old=" #if NEGRONI_HFS\n \t/* HFS is built in on NEGRONI: register it like its kext would, before mounting root. */\n"
-             " \textern void negroni_hfs_register(void);\n",
-         new=" #if CONFIG_PROC_UUID_POLICY\n \t/* Initial proc_uuid_policy subsystem */\n"
-             " \tbsd_init_kprintf(\"calling proc_uuid_policy_init()\\n\");\n",
-         why="context: no built-in HFS (0026) on 12377 yet; anchor on the 12377 line after vfsinit()"),
-    dict(patches=["0037", "0057"], kind="sub", file="config/MASTER.arm64.negroni", old=" negroni_hfs", new="",
-         why="no negroni_hfs option in the 12377 master config (HFS, 0026, is not staged on 12377 yet)"),
     dict(patches=["0039"], kind="sub", file="bsd/kern/kern_core.c", old="#if CONFIG_COREDUMP\n",
          new="#if CONFIG_COREDUMP || CONFIG_UCOREDUMP\n", why="12377 guard of kern_core.c"),
     dict(patches=["0043"], kind="sub", file="osfmk/kern/exception.c", old="#include <vm/vm_shared_region.h>",
@@ -80,8 +72,22 @@ RULES = [
     dict(patches=["0395"], kind="port", file="osfmk/kern/sched_prim.c", part="0395-negroni-cpuperf.patch",
          why="12377 scheduler: idle choice in choose_processor uses idle_map after the perfcontrol preferred/"
              "avoided maps; the realtime choice moved to sched_rt.c (non-SMT pset_choose_processor_for_realtime_thread)"),
-    dict(patches=["0031"], kind="drop_file", file="bsd/negroni_hfs/*",
-         why="no built-in HFS (0026) on 12377 yet: its HFS hunks wait for the 12377 HFS stage"),
+    # 0026's Makefile.template hunk is anchored on the 8796 negroni_pthread block, which 12377 does not
+    # build (0019 is open). The same lines go in at the machine-independent per-file flags section.
+    dict(patches=["0026"], kind="drop_file", file="bsd/conf/Makefile.template",
+         why="context: 12377 has no negroni_pthread lines in Makefile.template (post_sub adds the HFS block)"),
+    dict(patches=["0026"], kind="post_sub", file="bsd/conf/Makefile.template",
+         old="#\n# Machine-independent per-file flags\n#\n",
+         new="#\n# Machine-independent per-file flags\n#\n\n"
+             "# Apple OSS HFS built in (bsd/negroni_hfs): compiled like the kext, see negroni_hfs_compat.h.\n"
+             "# The compat header must come after the kernel's -D options, hence _CFLAGS_ADD.\n"
+             "NEGRONI_HFS_ROOT = $(SRCROOT)/bsd/negroni_hfs\n"
+             "NEGRONI_HFS_OBJS = BTree.o BTreeAllocate.o BTreeMiscOps.o BTreeNodeOps.o BTreeNodeReserve.o BTreeScanner.o BTreeTreeOps.o BTreeWrapper.o CatalogUtilities.o FileExtentMapping.o FileIDsServices.o MacOSStubs.o UnicodeWrappers.o VolumeAllocation.o hfs_attrlist.o hfs_btreeio.o hfs_catalog.o hfs_chash.o hfs_cnode.o hfs_cprotect.o hfs_endian.o hfs_extents.o hfs_fsinfo.o hfs_hotfiles.o hfs_journal.o hfs_link.o hfs_lookup.o hfs_notification.o hfs_quota.o hfs_readwrite.o hfs_resize.o hfs_search.o hfs_vfsops.o hfs_vfsutils.o hfs_vnops.o hfs_xattr.o rangelist.o hfs_encodinghint.o hfs_encodings.o negroni_hfs_iokit.o\n"
+             "$(foreach o,$(NEGRONI_HFS_OBJS),$(eval $(o)_CFLAGS_ADD += -include $(NEGRONI_HFS_ROOT)/negroni_hfs_compat.h -I$(NEGRONI_HFS_ROOT) -I$(NEGRONI_HFS_ROOT)/core))\n"
+             "# HFSEncodings is a separate kext on Apple with its own allocation counter.\n"
+             "hfs_encodings.o_CFLAGS_ADD += -Dhfs_allocated=hfs_encodings_allocated\n"
+             "hfs_encodinghint.o_CFLAGS_ADD += -Dhfs_allocated=hfs_encodings_allocated\n",
+         why="Makefile.template has no pthread block on 12377: HFS build flags at the per-file flags section"),
 ]
 
 # Files that the 12377 base patches own: the base holds the iOS 16 change of these files, ported to 12377
