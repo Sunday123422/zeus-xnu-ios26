@@ -722,26 +722,43 @@ edit(
             "void\npthread_init(void)\n{\n",
             "/* zeus: reset the VM after zeusreboot seconds (default 180, 0 = off)\n"
             " * so a stuck boot returns to Android without a physical power\n"
-            " * cycle.  Use the port's own restart path: it sets the reboot\n"
-            " * reason and fixes the PS_HOLD type before PSCI SYSTEM_RESET (a\n"
-            " * leftover SHUTDOWN type would turn the reset into a power off). */\n"
+            " * cycle.  Busy-wait on mach_absolute_time instead of IOSleep: the\n"
+            " * deferred driver starts after ~25 s never run, so the timer\n"
+            " * callouts look dead; the heartbeat kprintf every 10 s tells\n"
+            " * whether the scheduler itself still runs. */\n"
             "extern int PE_parse_boot_argn(const char *, void *, int);\n"
-            "extern void IOSleep(unsigned int);\n"
             "extern void negroni_reboot(unsigned reason);\n"
+            "extern uint64_t mach_absolute_time(void);\n"
+            "extern void nanoseconds_to_deadline(uint64_t, uint64_t *);\n"
             "\n"
             "static void\n"
             "zeus_selfreset_thread(void *arg __unused, wait_result_t wr __unused)\n"
             "{\n"
             "\tint secs = 180;\n"
+            "\tuint64_t base, step, hb, deadline;\n"
+            "\tunsigned n = 0;\n"
             "\n"
             '\tPE_parse_boot_argn("zeusreboot", &secs, sizeof(secs));\n'
             "\tif (secs <= 0) {\n"
             "\t\tthread_terminate(current_thread());\n"
             "\t}\n"
-            "\tIOSleep((unsigned)secs * 1000u);\n"
-            "\tnegroni_reboot(0);\n"
+            "\tnanoseconds_to_deadline(0, &base);\n"
+            "\tnanoseconds_to_deadline(10ull * NSEC_PER_SEC, &hb);\n"
+            "\tstep = hb - base;\n"
+            "\tnanoseconds_to_deadline((uint64_t)secs * NSEC_PER_SEC, &deadline);\n"
             "\tfor (;;) {\n"
-            "\t\t__asm__ volatile(\"\" ::: \"memory\");\n"
+            "\t\tuint64_t now = mach_absolute_time();\n"
+            "\t\tif (now >= hb) {\n"
+            "\t\t\tkprintf(\"zeus selfreset alive %u s\\n\", (n + 1u) * 10u);\n"
+            "\t\t\tn++;\n"
+            "\t\t\thb += step;\n"
+            "\t\t}\n"
+            "\t\tif (now >= deadline) {\n"
+            "\t\t\tkprintf(\"zeus selfreset: rebooting\\n\");\n"
+            "\t\t\tnegroni_reboot(0);\n"
+            "\t\t\tdeadline = now + step;   /* restart returned: wait again */\n"
+            "\t\t}\n"
+            "\t\t__asm__ volatile(\"yield\" ::: \"memory\");\n"
             "\t}\n"
             "}\n"
             "\n"
@@ -845,6 +862,22 @@ edit(
             "\t\t;\n"
             "\t}\n"
             "#else\n",
+        ),
+    ],
+)
+
+# 17 -- bsd_init's stage prints are compiled out (DEBUG_BSDINIT 0) and the
+#        kernel goes silent after the USB driver start, so the mount path is
+#        invisible.  Turn the stage prints on: "calling loopattach",
+#        "calling inittodr", "calling setconf", "vfs_mountroot" and the
+#        failure "cannot mount root, errno = N" will show where it stops.
+edit(
+    "bsd/kern/bsd_init.c",
+    [
+        (
+            "bsd init debug prints",
+            "#define DEBUG_BSDINIT 0\n",
+            "#define DEBUG_BSDINIT 1\n",
         ),
     ],
 )
