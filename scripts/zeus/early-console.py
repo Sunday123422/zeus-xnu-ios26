@@ -784,4 +784,35 @@ edit(
     ],
 )
 
+# 15 -- the OEM bootloader does not write iBoot's /chosen
+#        "kernel-ctrr-to-be-enabled" property, so ml_unsafe_kernel_text()
+#        asserts in pmap setup.  No CTRR exists here: default to unsafe
+#        kernel text (PPL disabled) when the property is missing.
+edit(
+    "osfmk/arm64/machine_routines.c",
+    [
+        (
+            "unsafe kernel text default",
+            "\tif (SecureDTLookupEntry(0, \"/chosen\", &entry) == kSuccess &&\n"
+            "\t    SecureDTGetProperty(entry, \"kernel-ctrr-to-be-enabled\", &value, &size) == kSuccess &&\n"
+            "\t    size == sizeof(int)) {\n"
+            "\t\t_unsafe_kernel_text_initialized = true;\n"
+            "\t\t_unsafe_kernel_text = (0 == *(const int *)value);\n"
+            "\t}\n",
+            "\tif (SecureDTLookupEntry(0, \"/chosen\", &entry) == kSuccess &&\n"
+            "\t    SecureDTGetProperty(entry, \"kernel-ctrr-to-be-enabled\", &value, &size) == kSuccess &&\n"
+            "\t    size == sizeof(int)) {\n"
+            "\t\t_unsafe_kernel_text_initialized = true;\n"
+            "\t\t_unsafe_kernel_text = (0 == *(const int *)value);\n"
+            "\t} else {\n"
+            "\t\t/* zeus: the OEM bootloader does not pass this iBoot\n"
+            "\t\t * property.  There is no CTRR on this SoC, so the\n"
+            "\t\t * kernel text is unsafe and PPL stays off. */\n"
+            "\t\t_unsafe_kernel_text_initialized = true;\n"
+            "\t\t_unsafe_kernel_text = true;\n"
+            "\t}\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
