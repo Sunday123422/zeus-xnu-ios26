@@ -73,6 +73,21 @@ hook = ('        if [ -n "${NEGRONI_SERIES:-}" ]; then\n'
 open(p, "w").write(t.replace(loop, loop + hook))
 PY
 export NEGRONI_SERIES=$REPO/scripts/ios26/apply-series.py
+# the workflow's second hook: the zeus customisation (scripts/zeus/early-console.py) runs on the
+# tree right after the series; without it the local kernel misses every zeus edit.
+python3 -I - "$W/dxb/build.sh" <<'PYZEUS'
+import sys
+p = sys.argv[1]
+t = open(p).read()
+anchor = ('            [ "$rc" = 0 ] || { error "negroni series: unexpected result (series-report.txt)"; exit 1; }\n'
+          '        fi\n')
+assert t.count(anchor) == 1, "negroni series hook changed"
+zeus = ('        if [ -n "${ZEUS_XNU:-}" ]; then\n'
+        '            python3 -I "${ZEUS_XNU}" "${WORK_DIR}/xnu" || { error "zeus customisation failed"; exit 1; }\n'
+        '        fi\n')
+open(p, "w").write(t.replace(anchor, anchor + zeus))
+PYZEUS
+export ZEUS_XNU=$REPO/scripts/zeus/early-console.py
 
 [ -d "$W/xnu-pristine/.git" ] || git clone -q --depth 1 --branch "$XNU_TAG" https://github.com/apple-oss-distributions/xnu.git "$W/xnu-pristine"
 rm -rf "${W:?}/dxb/xnu" "${W:?}/dxb/build/xnu.obj" "${W:?}/dxb/build/xnu.sym"
