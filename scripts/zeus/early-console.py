@@ -925,4 +925,37 @@ edit(
 )
 
 
+# 20 -- parse_machfile failures only surface as EXEC_EXIT_REASON_BAD_MACHO at
+#        exec time; print the pass and the load command that failed, and the
+#        state at the end of parsing (signatures, dylinker, threads, pagezero).
+edit(
+    "bsd/kern/mach_loader.c",
+    [
+        (
+            "zeus parse fail",
+            "\t\t\tif (ret != LOAD_SUCCESS) {\n"
+            "\t\t\t\tbreak;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif (ret != LOAD_SUCCESS) {\n",
+            "\t\t\tif (ret != LOAD_SUCCESS) {\n"
+            "\t\t\t\tprintf(\"zeus: parse fail pass=%d cmd=%x ret=%d\\n\", pass, lcp->cmd, ret);\n"
+            "\t\t\t\tbreak;\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tif (ret != LOAD_SUCCESS) {\n",
+        ),
+        (
+            "zeus parse end",
+            "\tif (ret == LOAD_SUCCESS) {\n"
+            "\t\tif (!got_code_signatures && cs_process_global_enforcement()) {\n"
+            "\t\t\tret = LOAD_FAILURE;\n",
+            "\tprintf(\"zeus: parse end ret=%d sig=%d dyld=%d th=%d pz=%d\\n\", ret, got_code_signatures, result->needs_dynlinker, result->thread_count, result->has_pagezero);\n"
+            "\tif (ret == LOAD_SUCCESS) {\n"
+            "\t\tif (!got_code_signatures && cs_process_global_enforcement()) {\n"
+            "\t\t\tret = LOAD_FAILURE;\n",
+        ),
+    ],
+)
+
 print("zeus customisation: " + "; ".join(report))
