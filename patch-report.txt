@@ -1,0 +1,8 @@
+Applying add_iboot_header.patch
+Applying define_esr_ec_pac_fail_unconditionally.patch
+Applying disable_bti_vmapple.patch
+Applying dsymutil_no_process_substitution.patch
+Applying guard_sptm_user_pointer_ops_with_pac.patch
+Skipping link_kdk.patch (already upstream, previously applied, or malformed): error: patch failed: makedefs/MakeInc.def:1095
+Skipping remove_applefeatures_include.patch (already upstream, previously applied, or malformed): error: patch failed: osfmk/vm/vm_resident.c:61
+Applying simplify_san_lipo.patch
