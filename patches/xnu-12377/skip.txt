@@ -40,3 +40,4 @@
 0362-negroni-kmem-report.patch open: 12377 kmem ranges differ (no kmem_large_ranges/sprayqtn split; kalloc_large reworked); the KMEM report needs a rewrite
 0066-negroni-crash-fault-region.patch open: 12377 VM map uses range locks (no vm_map_lock_read/vm_map_lookup_entry); the fault-region crash line needs a rewrite
 0401-negroni-ram-7g.patch open: added to the series after the last 12377 build (dated 2026-10-29) with no BASE_OWNED entry; its arm_init.c / conf/files.arm64 hunks are owned by base 0003 and must be ported there. Skipping keeps the 3 GiB maxmem window, which is what the iOS 16 kernel booted on.
+0020-stage-bearssl.sh replaced: staged by patches/xnu-12377/stage/0020-stage-bearssl.sh (local source cache, slop 0020 stays skipped for the network-free Mac)

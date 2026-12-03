@@ -2,6 +2,9 @@
 # Stage Apple's open source HFS for the NEGRONI built-in filesystem (bsd/negroni_hfs) on xnu-12377.
 # This is the 12377 replacement for slop's 0026-stage-hfs.sh (which pairs hfs-627 with xnu-8796).
 # apply-series.py runs it from the XNU source root after the base patches, before the series.
+#
+# Offline fallback: if a checkout of the sources exists (HFS_SRC, or ~/zeus-cache/hfs715),
+# it is used instead of the git fetch; the build Mac's own network cannot reach github.
 set -euo pipefail
 
 [[ "${MACHINE_CONFIG:-}" == NEGRONI ]] || exit 0
@@ -11,18 +14,29 @@ if [[ "${MACOS_VERSION:-}" != "26.5" ]]; then
 fi
 [[ -f bsd/kern/bsd_init.c ]] || exit 1
 
-# hfs-715.120.4 is the tag published with the macOS 26.5 (xnu-12377.121.6) sources.
-# Fetch the immutable commit, never a moving branch/tag.
 hfs_sha=124b970fd5390f1c2cd6f985478616a04f6eeb1f
-hfs_tmp=$(mktemp -d)
-trap 'rm -rf "$hfs_tmp"' EXIT
-git init -q "$hfs_tmp"
-git -C "$hfs_tmp" fetch -q --depth 1 \
-    https://github.com/apple-oss-distributions/hfs "$hfs_sha"
-git -C "$hfs_tmp" checkout -q FETCH_HEAD
-[[ "$(git -C "$hfs_tmp" rev-parse HEAD)" == "$hfs_sha" ]]
+hfs_src=${HFS_SRC:-}
+if [[ -z "$hfs_src" && -f "$HOME/zeus-cache/hfs715/core/hfs.h" ]]; then
+    hfs_src=$HOME/zeus-cache/hfs715
+fi
 
-python3 - "$hfs_tmp" <<'PY'
+hfs_tmp=
+if [[ -z "$hfs_src" ]]; then
+    # hfs-715.120.4 is the tag published with the macOS 26.5 (xnu-12377.121.6) sources.
+    # Fetch the immutable commit, never a moving branch/tag.
+    hfs_tmp=$(mktemp -d)
+    trap 'rm -rf "$hfs_tmp"' EXIT
+    git init -q "$hfs_tmp"
+    git -C "$hfs_tmp" fetch -q --depth 1 \
+        https://github.com/apple-oss-distributions/hfs "$hfs_sha"
+    git -C "$hfs_tmp" checkout -q FETCH_HEAD
+    [[ "$(git -C "$hfs_tmp" rev-parse HEAD)" == "$hfs_sha" ]]
+    hfs_src=$hfs_tmp
+else
+    echo "using cached hfs sources: $hfs_src"
+fi
+
+python3 - "$hfs_src" <<'PY'
 from pathlib import Path
 import shutil
 import sys
