@@ -47,7 +47,7 @@ overlay 打补丁进来，不在基础 DTB 里。
 | 驱动名 / 版本 | `fts` / `5.2.4.1`（`FTS_TS_DRV_VER 0x05020401`） | `[SRC]` fts.h:49-51 |
 | 模块名 | `fts_touch_spi`（`CONFIG_TOUCHSCREEN_ST_FTS_V521_SPI`） | `[SRC]` Makefile |
 | 运行时模块 | `fts_touch_spi(O)` **已加载并绑定** | `[DM]` |
-| 固件名（副屏） | `st_fts_l18_sec.ftb`，limits `stm_fts_production_limits_sec.csv` | `[DT]` |
+| 固件名（主触控） | `st_fts_l2.ftb`（`st_fts_l2_thp.ftb`），limits `stm_fts_production_limits.csv` | `[DT]` zeus 条目 35–37 `fragment@31 fts@0` |
 | tp-vendor | `0x38` | `[DT]` |
 
 > **更正 1（相对原计划）**：最初按模块列表里的 `focaltech_fts` 判定为 FocalTech，
@@ -61,14 +61,14 @@ overlay 打补丁进来，不在基础 DTB 里。
 
 | 项 | 值 | 出处 |
 |---|---|---|
-| 控制器 | **QUPV3 **SE4** → `/soc/spi@990000`** | `[DT]` `__fixups__`: `qupv3_se4_spi = /fragment@32:target:0` |
+| 控制器 | **QUPV3 SE4 → `/soc/spi@990000`**，DT 节点 `/soc/spi@990000/fts@0`（compatible `st,spi`） | `[DT]` 合并 FDT `work/zeus.fdt` / zeus 条目 35–37 `fragment@31` |
 | 基址 / 长度 | `0x00990000` / `0x4000` | `[DT]` `reg = <0x990000 0x4000>` |
 | compatible | `qcom,spi-geni` | `[DT]` |
 | 中断 | `interrupts = <0 0x25d 4>` → GIC **SPI 605 = INTID 637**，level-high | `[DT]` |
 | 时钟名 | `se-clk` / `m-ahb` / `s-ahb` | `[DT]` |
-| DT 最大频率 | `spi-max-frequency = 0x2faf080` = **50 MHz** | `[DT]` |
+| 最大频率 | 控制器 `0x2faf080` 50 MHz；fts 节点 `spi-max-frequency = 0xb71b00` = **12 MHz** | `[DT]` |
 | 驱动侧配置 | `SPI_MODE_0`，`bits_per_word = 8`，`SPI_CLOCK_FREQ` | `[SRC]` fts.c:8433-8438 |
-| 副触控 | `fts-sec@0` 挂在 `qupv3_se19_spi` = `/soc/i2c@890000` | `[DT]` |
+| 副触控 | Zizhan 条目有 `fts-sec@0`；zeus 合并 FDT 未启用副触控 | `[DT]` |
 
 SE 编号 → 地址对照（`[DT]` `__symbols__`）：`se4 = 0x990000`、`se19 = 0x890000`、
 `se8 = 0xa80000`、`se15 = 0x880000`。三个 QUPV3 块：`0x880000/0x980000/0xa80000`。
@@ -77,17 +77,19 @@ SE 编号 → 地址对照（`[DT]` `__symbols__`）：`se4 = 0x990000`、`se19 
 
 | 信号 | GPIO | 说明 | 出处 |
 |---|---|---|---|
-| SPI MISO/MOSI/CLK/CS | **16 / 17 / 18 / 19** | function `qup4`，drive-strength 6，bias-disable | `[DT]` `qupv3_se4_spi_active` |
-| RESET | **20** | active low，`fts,reset-gpio = <&tlmm 20 0>` | `[DT]` |
-| IRQ | **21** | `fts,irq-gpio = <&tlmm 21 0x2008>`，`interrupts = <21 0x2008>` | `[DT]` |
+| SPI MISO/MOSI/CLK/CS | **16 / 17 / 18 / 19**（16/17 谁为 MISO 运行时探测） | function `qup4`，drive-strength 6，bias-disable | `[DT]` `qupv3_se4_spi_active` |
+| RESET | **20** | active low，`fts,reset-gpio = <&tlmm 20 0>`；`mi_ts_active` 配 GPIO+pull-up | `[DT]` |
+| IRQ | **21** | active low，`fts,irq-gpio = <&tlmm 21 0x2008>`，`interrupts = <21 0x2008>` | `[DT]` |
+| AVDD 使能 | **97**（0x61） | fixed regulator `touch_avdd_vreg`，`enable-active-high`，`gpio = <&tlmm 0x61 0>` | `[DT]` `/soc/touch_avdd_vreg` |
 
 ### 2.4 坐标空间
 
 | 项 | 值 | 出处 |
 |---|---|---|
-| `fts,x-max` | `19140` | `[DT]` |
-| `fts,y-max` | `21600` | `[DT]` |
+| `fts,x-max` | `14400`（0x3840，10× = 1440 px） | `[DT]` 合并 FDT `fts@0`（19140/21600 是 Zizhan 条目 40–42） |
+| `fts,y-max` | `32000`（0x7d00，10× = 3200 px） | `[DT]` 合并 FDT `fts@0` |
 | `fts,support-super-resolution` | `1`（坐标 10× 上报，过滤参数用 `max/10`） | `[DT]` + `[SRC]` fts.c:6091-6114 |
+| 供电 | AVDD=`touch_avdd_vreg`（GPIO97 高有效）；DVDD=`L2C`=`pm8350c_l2`（`rpmh-regulator-ldoc2`，1800 mV，mode 4/HPM） | `[DT]` 合并 FDT `/soc/touch_avdd_vreg`、`rpmh-regulator-ldoc2` |
 | 驱动默认（无 DT 时） | `X_AXIS_MAX 1080` / `Y_AXIS_MAX 2340` | `[SRC]` fts.h:112-115 |
 | 用法 | 直接写 `ABS_MT_POSITION_X/Y` 的 max，由 Android InputReader 缩放到显示 | `[SRC]` fts.c:8588-8594 |
 
@@ -99,14 +101,14 @@ SE 编号 → 地址对照（`[DT]` `__symbols__`）：`se4 = 0x990000`、`se19 
 | 项 | 值 | 出处 |
 |---|---|---|
 | 事件记录大小 | `FIFO_EVENT_SIZE = 8` 字节 | `[SRC]` ftsHardware.h:128 |
-| 读全部事件 | `FIFO_CMD_READALL = 0x86`（另有 `0x87` 变体，随 FTI 配置） | `[SRC]` ftsHardware.h:132-134 |
+| 读全部事件 | SPI 分支 `FIFO_CMD_READALL = 0x87`（I²C 为 0x86）；`DUMMY_FIFO = 1`（读首字节丢弃） | `[SRC]` ftsHardware.h SPI 分支（GitHub zeus-s-oss 已核） |
 | 设扫描模式 | `FTS_CMD_SCAN_MODE = 0xA0`，参数 `SCAN_MODE_ACTIVE = 0x00` | `[SRC]` ftsSoftware.h:56 |
 | 设特性 | `FTS_CMD_FEATURE = 0xA2` | `[SRC]` ftsSoftware.h:64 |
 | 系统命令 | `FTS_CMD_SYSTEM = 0xA4`，`LOAD_SYS_INFO = 0x01` | `[SRC]` |
-| 读 HW 寄存器 | `FTS_CMD_HW_REG_R = 0xFA`/`0xFB`（随 FTI 变体），16-bit 地址 | `[SRC]` ftsHardware.h:140-153 |
+| 读 HW 寄存器 | SPI 分支 `FTS_CMD_HW_REG_R = 0xFB`，`FTS_CMD_HW_REG_W = 0xFA`，4 字节地址（`ADDR_SIZE_HW_REG=BITS_32`），读也带 1 dummy 字节 | `[SRC]` ftsHardware.h / ftsCore.h |
 | 芯片 ID 地址 | `ADDR_DCHIP_ID = 0x20000000`，读 2 字节 | `[SRC]` ftsHardware.h:204 |
 | 芯片 ID 合法值 | `0x36` + `0x39` / `0x40` / `0x48` / `0x50` | `[SRC]` ftsHardware.h:28-38 |
-| FIFO 首字节 | `DUMMY_FIFO = 0` 或 `1`（随变体） | `[SRC]` ftsHardware.h:171-176 |
+| FIFO 首字节 | SPI 分支 `DUMMY_FIFO = 1`，`DUMMY_FRAMEBUFFER = 1` | `[SRC]` ftsHardware.h SPI 分支 |
 
 **SPI 帧格式**（`[SRC]` ftsIO.c `fts_writeRead`）：一次 CS 拉低之内，
 先发命令字节（`tx`），随后连续钟出读数据（`rx`），最后拉高 CS。
@@ -290,10 +292,7 @@ TLMM 引脚控制、位翻转 SPI 传输、FTS 协议解码、驱动主体、主
 ## 8. 尚未确定 / 需上机确认
 
 1. **`HCR_EL2.APK/API`**：Gunyah 是否 trap EL1 写 PAC 密钥寄存器 —— 仍然只能上机证伪。
-2. **FTS 的 FTI 变体**（`FTS_CMD_HW_REG_R` 是 0xFA 还是 0xFB、`DUMMY_FIFO` 是 0 还是 1、
-   `FIFO_CMD_READALL` 是 0x86 还是 0x87、`SPI_CLOCK_FREQ` 具体值）—— 由
-   `ftsHardware.h` 的 `#ifdef` 决定，需从编译产物或上机读取。
-3. **`fts,x-max=19140 / y-max=21600` 的真实含义** —— 与 1440×3200 不同坐标系，
-   上机后应读 IC 自身分辨率而不是依赖 DT。
+2. ~~FTS 的 FTI 变体~~（已从 GitHub `zeus-s-oss` 源码核实）：SPI 分支 `HW_REG_R=0xFB`、`HW_REG_W=0xFA`、`FIFO_CMD_READALL=0x87`、`DUMMY_FIFO=1`、`DUMMY_FRAMEBUFFER=1`、`ADDR_SIZE_HW_REG=4`、`SPI_CLOCK_FREQ=12000000`；`SALIXP` 芯片 ID `0x36 0x40`。
+3. ~~`fts,x-max=19140 / y-max=21600`~~（Zizhan 的数值）：zeus 合并 FDT 为 `x-max=14400 / y-max=32000`，即 10× super-resolution 的 1440×3200 面板坐标。
 4. **面板是 l1 还是 l2**（两个供应商，timing 可能不同）—— 需读面板 ID。
 5. 备份尚未离机（`backup/partitions/` 还没复制到 U 盘/网盘）。
