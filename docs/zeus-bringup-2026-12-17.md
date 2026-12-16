@@ -2,18 +2,21 @@
 
 State at 01:30 CST (see ERROR-LEDGER.md for evidence per entry):
 
-- Latest tested boot: **boot 506 / M0010-EY** (kernel-129, single CPU, `MU_TOUCH=1`,
-  full GPU args). UI Setup/charging screens render via GPU 2D scaled present
-  (sustained 113-120 presented frames/s over 7 s during Setup animation, GPU
-  blit ~216 us); touch driver initialises (ST FingerTipS over bit-banged SPI),
-  FIFO polling works (physical finger tap still to be logged after the IRQ
-  polarity fix; FIFO is polled unconditionally every 10 ms).
+- Latest tested boot: **boot 507 / M0010-EZ** (kernel-130, single CPU, `MU_TOUCH=1`,
+  full GPU args): **zero CRASH lines** in the whole boot (`grep -c "CRASH "` = 0).
+  Setup UI is shown and Setup[260] runs normally; GPU 2D scaled present sustains
+  109-120 swaps/presents per second with GPU 100% and ~215 us blit during the
+  Setup animation; `IODeviceTree:/product` and `/chosen/manifest-properties`
+  are published (FT-7), so SpringBoard/backboardd see the product node and
+  libimage4 no longer panics. Touch driver (ST FTS over bit-banged SPI) runs
+  normally (`id 36 40 ok`, ready=0, scan A0 00 01, unconditional 10 ms FIFO
+  polling); the physical finger touch event is the only remaining verification
+  (user was asleep; M0010-FA is left running with `zeusreboot=28800` and
+  `negronitouchlog=1` for that test).
 - Crash fixes verified on device: sharingd SIGSEGV eliminated (boot 504:
   14 -> 0), MessagesBlastDoor eliminated (boot 505: 7 -> 0), liveactivitiesd
-  SIGTRAP eliminated (boot 506: 15 -> 0); boot 506 had only one RunningBoard
-  scene-update watchdog kill of first-launch Setup (relaunched as pid 273,
-  Setup UI shown). `cryptexd` libimage4 IODT node fix (kernel-130, FT-7) is
-  packed in M0010-EZ and being tested.
+  SIGTRAP and main-QoS/logd CPU starvation eliminated (boot 506: 15 -> 0),
+  cryptexd/libimage4 IODT nodes added (boot 507: 0 crashes).
 - Consolidated kernel diff: `patches/xnu/zeus-bringup-2026-12-17-kernel-fixes.patch`
   (touch driver + RPMh ldoc2, NOJOP PAC strip in status.c, sandbox op2 in
   negroni_amfi.c, main_qos in pthread_shims.c, IODT product/manifest nodes in
