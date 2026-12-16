@@ -1,0 +1,1427 @@
+### bsd/dev/negroni_touch.c
+--- bsd/dev/negroni_touch.c.beforeFT1	2026-12-16 23:49:57
++++ bsd/dev/negroni_touch.c	2026-12-17 01:03:56
+@@ -1,310 +1,533 @@
+-/*
+- * NEGRONI Synaptics S3908 (TouchComm, I2C 0x4b) touch.
+- * QUP0 SE4 has its FIFO disabled (GPI only, DMA block secure-locked), so the
+- * bus is open-drain GPIO16/17 I2C, the same code as Mu's NegroniTouchDxe
+- * (bsd/dev/negroni_touch/ = ios-sweet drivers/negroni-touch). Mu powers the
+- * panel (L6C, L3C, 1.8 V switch) and leaves it on; this thread polls ATTN
+- * (GPIO21, active low) every 10 ms and reports fingers to NegroniHIDTouch.
+- * Call once after the scheduler is running.
+- */
+-#if defined(ARM64_BOARD_CONFIG_NEGRONI)
+-#include <sys/param.h>
+-#include <sys/systm.h>
+-#include <sys/errno.h>
+-#include <kern/clock.h>
+-#include <kern/thread.h>
+-#include <kern/sched_prim.h>
+-#include <machine/machine_routines.h>
+-#include <pexpert/pexpert.h>
+-
+-#include "negroni_touch/tlmm_i2c.h"
+-#include "negroni_touch/syna_tcm.h"
+-
+-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+-extern int negroni_rpmh_vreg_enable(const char *res, unsigned mv);   /* negroni_rpmh.c */
+-extern kern_return_t thread_terminate(thread_t);
+-extern void IOSleep(unsigned int milliseconds);
+-extern void negroni_hid_touch(int finger, int down, int x, int y);
+-extern void negroni_fp_touch(int finger, int down, int x, int y);   /* 0354: NegroniFramebuffer.cpp, fingerprint overlay */
+-extern void negroni_input_boost(void);   /* 0389: negroni_adreno.c, GPU level floor at touch (the one input-boost hook) */
+-extern void negroni_cpuperf_input(void); /* 0395: negroni_cpuperf.c, CPU input boost (WALT input-boost.c) */
+-void negroni_touch_init(void);
+-
+-/* TLMM pages of GPIO16..23: SDA 16, SCL 17, reset 20, ATTN 21 */
+-#define TOUCH_PINS_PA   (TLMM_BASE + TLMM_CTL(NT_PIN_I2C_SDA))
+-#define TOUCH_PINS_LEN  0x8000u
+-#define TOUCH_PIN(n)    ((uint32_t)((n) - NT_PIN_I2C_SDA) * 0x1000u)
+-/* 0448: the touch 1.8 V load switch (GPIO186) is far from GPIO16..23 and was never mapped
+- * or driven (nt_pins_setup() in tlmm.h was never called): the IC stayed unpowered and every
+- * I2C read NACKed (bus=-2). Map its page and drive it, and release reset (active low). */
+-#define TOUCH_PIN1V8_PA  (TLMM_BASE + TLMM_CTL(NT_PIN_1V8_EN))
+-#define TOUCH_PIN1V8_LEN 0x1000u
+-#define S3908_ADDR      0x4b
+-/* panel (5760x12864, touchpanel,panel-coords) to display pixels */
+-#define TOUCH_W         1125   /* 0447: the presented logical canvas (NegroniFramebuffer.cpp) */
+-#define TOUCH_H         2436
+-
+-static struct {
+-	bool started;
+-	int log;
+-	vm_offset_t pins;
+-	vm_offset_t pin1v8;
+-	struct tlmm_i2c line;
+-	struct gpio_i2c bus;
+-	struct tcm tcm;
+-	uint32_t active;
+-	int x[TCM_MAX_OBJECTS], y[TCM_MAX_OBJECTS];
+-} st;
+-
+-static void
+-touch_udelay(unsigned us)
+-{
+-	delay((int)us);
+-}
+-
+-static void
+-touch_wait_1ms(void)
+-{
+-	IOSleep(1);
+-}
+-
+-static int
+-touch_attn(void)
+-{
+-	return (int)(*(volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_IRQ) + 4) & TLMM_IN);
+-}
+-
+-static int
+-touch_i2c_read(void *ctx, uint8_t *buf, uint32_t len)
+-{
+-	return gpio_i2c_read(ctx, S3908_ADDR, buf, len);
+-}
+-
+-static int
+-touch_i2c_write(void *ctx, const uint8_t *buf, uint32_t len)
+-{
+-	return gpio_i2c_write(ctx, S3908_ADDR, buf, len);
+-}
+-
+-static void
+-touch_report(void)
+-{
+-	uint32_t mask = 0;
+-
+-	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
+-		const struct tcm_object *o = &st.tcm.obj[id];
+-		uint32_t bit = 1u << id;
+-
+-		if (o->status == 0) {
+-			continue;
+-		}
+-		int x = (int)((uint64_t)MIN(o->x, TCM_PANEL_MAX_X - 1) * TOUCH_W / TCM_PANEL_MAX_X);
+-		int y = (int)((uint64_t)MIN(o->y, TCM_PANEL_MAX_Y - 1) * TOUCH_H / TCM_PANEL_MAX_Y);
+-		mask |= bit;
+-		if (!(st.active & bit) || x != st.x[id] || y != st.y[id]) {
+-			negroni_hid_touch((int)id, 1, x, y);
+-			negroni_fp_touch((int)id, 1, x, y);
+-			negroni_input_boost();
+-			negroni_cpuperf_input();
+-			if (st.log && !(st.active & bit)) {
+-				printf("NEGRONI TOUCH: finger %u down %d,%d\n", id, x, y);
+-			}
+-		}
+-		st.x[id] = x;
+-		st.y[id] = y;
+-	}
+-	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
+-		uint32_t bit = 1u << id;
+-		if ((st.active & bit) && !(mask & bit)) {
+-			negroni_hid_touch((int)id, 0, st.x[id], st.y[id]);
+-			negroni_fp_touch((int)id, 0, st.x[id], st.y[id]);
+-		}
+-	}
+-	st.active = mask;
+-}
+-
+-static void
+-touch_release_all(void)
+-{
+-	for (unsigned id = 0; id < TCM_MAX_OBJECTS; ++id) {
+-		st.tcm.obj[id].status = 0;
+-	}
+-	touch_report();
+-}
+-
+-/* Drain pending messages (identify after reset, stale reports), then read the report config. */
+-static int
+-touch_setup(void)
+-{
+-	int rc = 1;
+-
+-	for (int i = 0; i < 50 && !touch_attn(); i++) {
+-		rc = tcm_read_message(&st.tcm);
+-		if (rc < 0) {
+-			break;
+-		}
+-	}
+-	printf("NEGRONI TOUCH: drain rc=%d code=%#x hdr %02x %02x %02x %02x bus=%d attn=%d\n",
+-	    rc, st.tcm.code, st.tcm.header[0], st.tcm.header[1], st.tcm.header[2],
+-	    st.tcm.header[3], st.tcm.transport_error, touch_attn());
+-	rc = tcm_get_report_config(&st.tcm, touch_wait_1ms);
+-	printf("NEGRONI TOUCH: report config rc=%d len=%u bus=%d\n",
+-	    rc, st.tcm.config_len, st.tcm.transport_error);
+-	return rc;
+-}
+-
+-/* 0450: scan the 7-bit I2C range for any ACKing slave (diagnostic for S3908 NACK). */
+-static void
+-touch_i2c_scan(void)
+-{
+-	int found = 0;
+-	for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+-		int rc = gpio_i2c_write(&st.bus, addr, NULL, 0);
+-		if (rc == 0) {
+-			printf("NEGRONI TOUCH: I2C ACK at 0x%02x\n", addr);
+-			found++;
+-		}
+-	}
+-	printf("NEGRONI TOUCH: I2C scan done, %d slave(s) ACKed\n", found);
+-}
+-
+-/*
+- * 0382 (README-power-idle.md): the ATTN poll is 10 ms; with the display asleep and no finger down it is
+- * negronitouch_dark_ms (default 50; 10 = as before). ATTN is a level (low until the report is read),
+- * so a slower poll only delays a report, it does not lose one.
+- */
+-extern int negroni_display_asleep;      /* NegroniFramebuffer.cpp */
+-static uint32_t touch_dark_ms = 50;
+-
+-static void
+-touch_thread(void *arg, wait_result_t result)
+-{
+-	unsigned delay_s = 5;
+-	(void)arg;
+-	(void)result;
+-
+-	(void)PE_parse_boot_argn("negronitouchdelay", &delay_s, sizeof(delay_s));
+-	printf("NEGRONI TOUCH: S3908 over GPIO I2C, starting in %u s\n", delay_s);
+-	IOSleep(delay_s * 1000u);
+-	st.pins = ml_io_map(TOUCH_PINS_PA, TOUCH_PINS_LEN);
+-	st.pin1v8 = ml_io_map(TOUCH_PIN1V8_PA, TOUCH_PIN1V8_LEN);
+-	if (!st.pins || !st.pin1v8) {
+-		printf("NEGRONI TOUCH: TLMM mapping failed\n");
+-		goto out;
+-	}
+-	{
+-		/* 0449: Mu NegroniTouchDxe's Probe() order, which the kernel port missed: hold reset
+-		 * low, vote PMIC RPMh L6C 1.8 V, switch the 1.8 V load (GPIO186) and pull ATTN up,
+-		 * vote L3C 3.008 V, wait 200 ms, release reset high, wait 200 ms for firmware boot. */
+-		volatile uint8_t *p18 = (volatile uint8_t *)st.pin1v8;
+-		int rc6, rc3;
+-		*(volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_RESET) + 4) = 0;
+-		*(volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_RESET)) =
+-		    TLMM_FUNC(0) | TLMM_DRIVE_MA(8) | TLMM_PULL_NONE | TLMM_OE;
+-		rc6 = EBUSY;
+-		for (unsigned i = 0; i < 40 && rc6 == EBUSY; i++) {
+-			rc6 = negroni_rpmh_vreg_enable("ldoc6", 1800);
+-			if (rc6 == EBUSY) {
+-				IOSleep(50);
+-			}
+-		}
+-		printf("NEGRONI TOUCH: ldoc6 1800 mV vote rc=%d\n", rc6);
+-		*(volatile uint32_t *)(p18 + 4) = TLMM_OUT;
+-		*(volatile uint32_t *)(p18 + 0) = TLMM_FUNC(0) | TLMM_DRIVE_MA(2) | TLMM_PULL_NONE | TLMM_OE;
+-		*(volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_IRQ)) =
+-		    TLMM_FUNC(0) | TLMM_DRIVE_MA(2) | TLMM_PULL_UP;
+-		/* 0450: park SDA/SCL as pulled-up GPIO idle before 2.8 V and reset release,
+-		 * as Mu's nt_pins_setup phase does; previously they were configured only after. */
+-		st.line.pins = (volatile uint8_t *)st.pins;
+-		tlmm_i2c_init(&st.bus, &st.line, touch_udelay);
+-		IOSleep(10);
+-		rc3 = EBUSY;
+-		for (unsigned i = 0; i < 40 && rc3 == EBUSY; i++) {
+-			rc3 = negroni_rpmh_vreg_enable("ldoc3", 3008);
+-			if (rc3 == EBUSY) {
+-				IOSleep(50);
+-			}
+-		}
+-		printf("NEGRONI TOUCH: ldoc3 3008 mV vote rc=%d\n", rc3);
+-		IOSleep(200);
+-		*(volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_RESET) + 4) = TLMM_OUT;
+-		IOSleep(200);
+-	}
+-	st.line.pins = (volatile uint8_t *)st.pins;
+-	tlmm_i2c_init(&st.bus, &st.line, touch_udelay);
+-	st.tcm.io.ctx = &st.bus;
+-	st.tcm.io.read = touch_i2c_read;
+-	st.tcm.io.write = touch_i2c_write;
+-	printf("NEGRONI TOUCH: reset=%d attn=%d sda=%d scl=%d 1v8en=%d\n",
+-	    (int)((*(volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_RESET) + 4) >> 1) & 1),
+-	    touch_attn(), ti_get_sda(&st.line), ti_get_scl(&st.line),
+-	    (int)((*(volatile uint32_t *)(st.pin1v8 + 4) >> 1) & 1));
+-	touch_i2c_scan();
+-
+-	if (touch_setup()) {
+-		/* Reset the IC (reset low 10 ms, firmware boot 200 ms) and try once more. */
+-		volatile uint32_t *rst = (volatile uint32_t *)(st.pins + TOUCH_PIN(NT_PIN_RESET) + 4);
+-		*rst = 0;
+-		IOSleep(15);
+-		*rst = TLMM_OUT;
+-		IOSleep(250);
+-		if (touch_setup()) {
+-			printf("NEGRONI TOUCH: no report config; stopping\n");
+-			goto out;
+-		}
+-	}
+-	printf("NEGRONI TOUCH: running, %ux%u -> %ux%u, poll 10 ms on ATTN\n",
+-	    TCM_PANEL_MAX_X, TCM_PANEL_MAX_Y, TOUCH_W, TOUCH_H);
+-
+-	unsigned errors = 0;
+-	for (;;) {
+-		for (int n = 0; n < 4 && !touch_attn(); n++) {
+-			int rc = tcm_read_message(&st.tcm);
+-			if (rc < 0) {
+-				if ((errors++ % 100u) == 0) {
+-					printf("NEGRONI TOUCH: read rc=%d bus=%d\n", rc, st.tcm.transport_error);
+-				}
+-				if (errors == 10) {
+-					touch_release_all();
+-				}
+-				break;
+-			}
+-			errors = 0;
+-			if (rc == 0 && st.tcm.code == TCM_REPORT_TOUCH && tcm_parse_touch(&st.tcm) == 0) {
+-				touch_report();
+-			}
+-		}
+-		IOSleep(st.active == 0 && __atomic_load_n(&negroni_display_asleep, __ATOMIC_ACQUIRE) ? touch_dark_ms : 10);
+-	}
+-out:
+-	(void)thread_terminate(current_thread());
+-	thread_block(THREAD_CONTINUE_NULL);
+-}
+-
+-void
+-negroni_touch_init(void)
+-{
+-	int enabled = 1;
+-	thread_t thread;
+-	if (st.started) {
+-		return;
+-	}
+-	st.started = true;
+-	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
+-	(void)PE_parse_boot_argn("negronitouchlog", &st.log, sizeof(st.log));
+-	(void)PE_parse_boot_argn("negronitouch_dark_ms", &touch_dark_ms, sizeof(touch_dark_ms));
+-	if (touch_dark_ms < 10 || touch_dark_ms > 200) {
+-		touch_dark_ms = touch_dark_ms < 10 ? 10 : 200;
+-	}
+-	if (!enabled) {
+-		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
+-		return;
+-	}
+-	kern_return_t kr = kernel_thread_start(touch_thread, NULL, &thread);
+-	if (kr == KERN_SUCCESS) {
+-		thread_deallocate(thread);
+-	} else {
+-		printf("NEGRONI TOUCH: kernel_thread_start failed %d\n", kr);
+-	}
+-}
+-#endif /* ARM64_BOARD_CONFIG_NEGRONI */
++/*
++ * zeus (Xiaomi 12 Pro, SM8450) touch: ST FingerTipS (FTS) over bit-banged SPI.
++ *
++ * Replaces the reference negroni Synaptics S3908 I2C bring-up (0448-0450):
++ * zeus has no S3908 on GPIO16/17 I2C, it has an ST FTS part on QUPV3 SE4:
++ *
++ *   GPIO16/17/18/19  SPI data/clk/cs (function qup4; 16/17 MISO/MOSI order probed)
++ *   GPIO20           RESET, active low
++ *   GPIO21           ATTN/IRQ, active low, pull-up
++ *   GPIO97           touch_avdd_vreg enable, active high (fixed regulator)
++ *   L2C / ldoc2      1.8 V dvdd rail (pm8350c_l2, 1800 mV)
++ *
++ * Source facts from the phone's merged zeus FDT (/soc/spi@990000/fts@0,
++ * /soc/touch_avdd_vreg, rpmh-regulator-ldoc2) and the vendor SPI driver
++ * (fts_spi: FTS_CMD_HW_REG_R=0xFB, FIFO_CMD_READALL=0x87, DUMMY_FIFO=1,
++ *  x-max=14400, y-max=32000).
++ *
++ * The QUP is not programmed (firmware/DMA/DFS not set up here); TLMM GPIO
++ * bit-bang keeps the transport in one MMIO mapping.  Poll ATTN every 10 ms.
++ * Call negroni_touch_init() once after the scheduler is running.
++ */
++#if defined(ARM64_BOARD_CONFIG_NEGRONI)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++#include "zeus_touch/tlmm.h"
++#include "zeus_touch/gpio_spi.h"
++#include "zeus_touch/fts_proto.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int negroni_rpmh_vreg_enable(const char *res, unsigned mv);
++extern kern_return_t thread_terminate(thread_t);
++extern void IOSleep(unsigned int milliseconds);
++extern void negroni_hid_touch(int finger, int down, int x, int y);
++extern void negroni_fp_touch(int finger, int down, int x, int y);
++extern void negroni_input_boost(void);
++extern void negroni_cpuperf_input(void);
++void negroni_touch_init(void);
++
++/* Map from TLMM pin 0 so the absolute-pin macros in tlmm.h apply directly. */
++#define ZT_PINS_PA	TLMM_BASE
++#define ZT_PINS_LEN	(TLMM_CTL(ZT_PIN_AVDD_EN) + 0x1000u)
++
++/* Raw FTS space (zeus DT, with fts,support-super-resolution = 1). */
++#define ZT_RAW_X_MAX	14400u
++#define ZT_RAW_Y_MAX	32000u
++/* NegroniHIDTouch presents the 1125x2436 logical canvas (logical 0447). */
++#define ZT_PANEL_W	1125
++#define ZT_PANEL_H	2436
++#define ZT_MAX_CONTACTS	10
++
++#define ZT_RESET_MS	10u
++#define ZT_BOOT_MS	20u
++#define ZT_READY_MS	600u
++
++struct zt_pins {
++	unsigned miso, mosi, clk, cs, reset, irq;
++};
++
++static struct {
++	int log;
++	int super_resolution;
++	unsigned half_us;
++	unsigned poll_ms;
++	struct zt_pins pins;
++	volatile uint8_t *tlmm;
++	struct gpio_spi bus;
++	unsigned raw_x_max, raw_y_max;
++	uint32_t active;
++	int x[16], y[16];
++	unsigned dbg_ev;
++	bool started;
++} zt = {
++	.super_resolution = 1,
++	.half_us = 1,
++	.poll_ms = 10,
++	.pins = { 16, 17, 18, 19, 20, 21 },
++	.raw_x_max = ZT_RAW_X_MAX,
++	.raw_y_max = ZT_RAW_Y_MAX,
++};
++
++/* ---- pin plumbing ---- */
++
++/*
++ * Busy-wait for the SPI half period.  XNU delay() blocks the thread on a timer
++ * wakeup when called outside a spin/preemption-disabled context; called once
++ * per bit that turned the 500 kHz bit-bang into thousands of timer interrupts
++ * per second.  Spin on the timebase instead.
++ */
++static void
++zt_delay_us(unsigned us)
++{
++	uint64_t interval = 0, deadline;
++
++	if (!us) {
++		us = 1;
++	}
++	clock_interval_to_absolutetime_interval(us, NSEC_PER_USEC, &interval);
++	deadline = mach_absolute_time() + interval;
++	while (mach_absolute_time() < deadline) {
++		__asm__ volatile("nop");
++	}
++}
++
++static void
++zt_cs(void *ctx, int v)
++{
++	(void)ctx;
++	/* Protocol layer asserts with 1; the FTS CS line is active low. */
++	tlmm_out(zt.tlmm, zt.pins.cs, v ? 0 : 1);
++}
++
++static void
++zt_clk(void *ctx, int v)
++{
++	(void)ctx;
++	tlmm_out(zt.tlmm, zt.pins.clk, v);
++}
++
++static void
++zt_mosi(void *ctx, int v)
++{
++	(void)ctx;
++	tlmm_out(zt.tlmm, zt.pins.mosi, v);
++}
++
++static int
++zt_miso(void *ctx)
++{
++	(void)ctx;
++	return tlmm_in(zt.tlmm, zt.pins.miso);
++}
++
++static int
++zt_attn(void)
++{
++	return tlmm_in(zt.tlmm, zt.pins.irq);
++}
++
++static void
++zt_pin_output(unsigned pin, int level, unsigned ma)
++{
++	tlmm_out(zt.tlmm, pin, level);
++	tlmm_cfg(zt.tlmm, pin, TLMM_FUNC(0) | TLMM_DRIVE_MA(ma) | TLMM_PULL_NONE | TLMM_OE);
++}
++
++static void
++zt_spi_pins_setup(void)
++{
++	/* Make both data pins inputs first so swapping MISO/MOSI cannot fight. */
++	tlmm_make_input(zt.tlmm, ZT_PIN_SPI_A);
++	tlmm_make_input(zt.tlmm, ZT_PIN_SPI_B);
++	tlmm_make_input(zt.tlmm, zt.pins.miso);
++	zt_pin_output(zt.pins.clk, 0, 6);
++	zt_pin_output(zt.pins.cs, 1, 6);	/* idle high (active low) */
++	zt_pin_output(zt.pins.mosi, 0, 6);
++	zt_pin_output(zt.pins.reset, 0, 8);	/* hold reset low */
++	tlmm_make_input_pullup(zt.tlmm, zt.pins.irq);
++}
++
++static void
++zt_reset_line(int high)
++{
++	tlmm_out(zt.tlmm, zt.pins.reset, high);
++}
++
++/* ---- FTS SPI protocol (vendor ftsIO.c fts_writeReadU8UX shape) ---- */
++
++/*
++ * Read 2-byte chip ID: one CS window [0xFB, 0x20,0x00,0x00,0x00] then 3 read
++ * bytes; DUMMY_FIFO=1 means the first read byte is discarded (fts.c:5390).
++ */
++static void
++zt_read_chip_id(uint8_t out[2])
++{
++	uint8_t cmd[1 + FTS_ADDR_SIZE_HW_REG] = {
++		FTS_CMD_HW_REG_R,
++		(uint8_t)(FTS_ADDR_DCHIP_ID >> 24),
++		(uint8_t)(FTS_ADDR_DCHIP_ID >> 16),
++		(uint8_t)(FTS_ADDR_DCHIP_ID >> 8),
++		(uint8_t)(FTS_ADDR_DCHIP_ID),
++	};
++	uint8_t buf[1 + 2] = { 0, 0, 0 };
++
++	out[0] = 0;
++	out[1] = 0;
++	gs_xfer(&zt.bus, cmd, sizeof(cmd), buf, sizeof(buf));
++	if (FTS_DUMMY_FIFO) {
++		out[0] = buf[1];
++		out[1] = buf[2];
++	} else {
++		out[0] = buf[0];
++		out[1] = buf[1];
++	}
++}
++
++static int
++zt_chip_id_known(const uint8_t id[2])
++{
++	if (id[0] != FTS_DCHIP_ID_0) {
++		return 0;
++	}
++	return id[1] == FTS_DCHIP_ID_1_A || id[1] == FTS_DCHIP_ID_1_B ||
++	       id[1] == FTS_DCHIP_ID_1_C || id[1] == FTS_DCHIP_ID_1_D;
++}
++
++/*
++ * FIFO read: one command byte 0x87, then 1 dummy byte + n*8 event bytes
++ * (vendor fts.c fts_event_handler / pollForEvent).  Copies the n events.
++ */
++static int
++zt_read_fifo(unsigned n, uint8_t *out)
++{
++	uint8_t cmd = FTS_FIFO_CMD_READALL;
++	uint8_t buf[1 + FTS_EVENT_SIZE * FTS_FIFO_DEPTH];
++
++	if (n == 0 || n > FTS_FIFO_DEPTH) {
++		return -1;
++	}
++	gs_xfer(&zt.bus, &cmd, 1, buf, 1 + n * FTS_EVENT_SIZE);
++	if (FTS_DUMMY_FIFO) {
++		for (unsigned i = 0; i < n * FTS_EVENT_SIZE; i++) {
++			out[i] = buf[1 + i];
++		}
++	} else {
++		for (unsigned i = 0; i < n * FTS_EVENT_SIZE; i++) {
++			out[i] = buf[i];
++		}
++	}
++	return 0;
++}
++
++/* Poll the FIFO for the CONTROLLER_READY (0x03) event after reset. */
++static int
++zt_wait_ready(unsigned ms)
++{
++	unsigned tries = ms / 10u;
++
++	if (!tries) {
++		tries = 1;
++	}
++	for (unsigned i = 0; i < tries; i++) {
++		uint8_t ev[FTS_EVENT_SIZE];
++
++		if (zt_read_fifo(1, ev) == 0) {
++			if (ev[0] == FTS_EVT_CONTROLLER_READY) {
++				return 0;
++			}
++			if (zt.log && ev[0] != FTS_EVT_NOEVENT && ev[0] != 0xff && i < 6) {
++				printf("ZEUS TOUCH: wait ev %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7]);
++			}
++		}
++		IOSleep(10);
++	}
++	return -1;
++}
++
++static int
++zt_set_active_mode(void)
++{
++	uint8_t cmd[3] = { FTS_CMD_SCAN_MODE, FTS_SCAN_MODE_ACTIVE, FTS_ACTIVE_MULTI_TOUCH };
++
++	return gs_write(&zt.bus, cmd, sizeof(cmd));
++}
++
++static void
++zt_release_all(void)
++{
++	for (unsigned id = 0; id < ZT_MAX_CONTACTS; id++) {
++		uint32_t bit = 1u << id;
++
++		if (zt.active & bit) {
++			negroni_hid_touch((int)id, 0, zt.x[id], zt.y[id]);
++			negroni_fp_touch((int)id, 0, zt.x[id], zt.y[id]);
++		}
++	}
++	zt.active = 0;
++}
++
++/*
++ * Drain all events queued in one interrupt batch.  Contacts are tracked by
++ * ENTER/MOTION/LEAVE events; absence from a batch does not lift a finger.
++ */
++static int
++zt_drain_events(void)
++{
++	uint8_t ev[FTS_EVENT_SIZE];
++	uint8_t rest[FTS_EVENT_SIZE * (FTS_FIFO_DEPTH - 1)];
++	unsigned remaining;
++	int handled = 0;
++
++	if (zt_read_fifo(1, ev) < 0) {
++		return -1;
++	}
++	remaining = fts_events_remaining(ev);
++	if (zt.log && ev[0] != FTS_EVT_NOEVENT && zt.dbg_ev < 64) {
++		zt.dbg_ev++;
++		printf("ZEUS TOUCH: ev %02x %02x %02x %02x %02x %02x %02x %02x rem=%u attn=%d\n",
++		    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7],
++		    remaining, zt_attn());
++	}
++	if (remaining) {
++		if (zt_read_fifo(remaining, rest) < 0) {
++			return -1;
++		}
++	}
++	for (unsigned i = 0; i <= remaining; i++) {
++		const uint8_t *e = i ? &rest[(i - 1) * FTS_EVENT_SIZE] : ev;
++		struct fts_point p;
++		unsigned id, eid;
++		uint32_t bit;
++
++		if (e[0] == FTS_EVT_NOEVENT) {
++			break;
++		}
++		if (!fts_is_point_event(e)) {
++			continue;
++		}
++		if (fts_decode_point(e, zt.super_resolution, &p) < 0) {
++			continue;
++		}
++		if (p.contact >= ZT_MAX_CONTACTS) {
++			continue;
++		}
++		id = p.contact;
++		bit = 1u << id;
++		eid = fts_event_id(e);
++		if (eid == (FTS_EVT_LEAVE_POINT >> 4)) {
++			if (zt.active & bit) {
++				negroni_hid_touch((int)id, 0, zt.x[id], zt.y[id]);
++				negroni_fp_touch((int)id, 0, zt.x[id], zt.y[id]);
++				zt.active &= ~bit;
++				handled++;
++				if (zt.log) {
++					printf("ZEUS TOUCH: contact %u up (attn=%d)\n", id, zt_attn());
++				}
++			}
++			continue;
++		}
++		int x = (int)fts_scale(p.x, zt.raw_x_max, ZT_PANEL_W);
++		int y = (int)fts_scale(p.y, zt.raw_y_max, ZT_PANEL_H);
++
++		if (!(zt.active & bit) || x != zt.x[id] || y != zt.y[id]) {
++			negroni_hid_touch((int)id, 1, x, y);
++			negroni_fp_touch((int)id, 1, x, y);
++			negroni_input_boost();
++			negroni_cpuperf_input();
++			if (zt.log && !(zt.active & bit)) {
++				printf("ZEUS TOUCH: contact %u down %d,%d (raw %u,%u attn=%d)\n",
++				    id, x, y, p.x, p.y, zt_attn());
++			}
++		}
++		zt.x[id] = x;
++		zt.y[id] = y;
++		zt.active |= bit;
++		handled++;
++	}
++	return handled;
++}
++
++/* ---- bring-up ---- */
++
++static int
++zt_power_up(void)
++{
++	int rc = EBUSY;
++
++	/* DT: reset low before rails, dvdd (ldoc2 1.8 V), 1 ms, avdd (GPIO97), 5 ms. */
++	zt_pin_output(ZT_PIN_RESET, 0, 8);
++	zt_pin_output(ZT_PIN_AVDD_EN, 0, 2);
++	for (unsigned i = 0; i < 40 && rc == EBUSY; i++) {
++		rc = negroni_rpmh_vreg_enable("ldoc2", 1800);
++		if (rc == EBUSY) {
++			IOSleep(50);
++		}
++	}
++	printf("ZEUS TOUCH: ldoc2 1800 mV vote rc=%d\n", rc);
++	IOSleep(1);
++	tlmm_out(zt.tlmm, ZT_PIN_AVDD_EN, 1);
++	IOSleep(5);
++	IOSleep(10);
++	printf("ZEUS TOUCH: avdd gpio97=%d reset=%d attn=%d\n",
++	    (int)((*(volatile uint32_t *)(zt.tlmm + TLMM_IO(ZT_PIN_AVDD_EN)) >> 1) & 1),
++	    (int)((*(volatile uint32_t *)(zt.tlmm + TLMM_IO(ZT_PIN_RESET)) >> 1) & 1),
++	    zt_attn());
++	return rc;
++}
++
++static int
++zt_probe_order(const struct zt_pins *p)
++{
++	uint8_t id[2];
++	int idok, ready;
++
++	zt.pins = *p;
++	zt_spi_pins_setup();
++	IOSleep(ZT_RESET_MS);
++	zt_reset_line(1);
++	IOSleep(ZT_BOOT_MS);
++	zt_read_chip_id(id);
++	idok = zt_chip_id_known(id);
++	ready = zt_wait_ready(ZT_READY_MS);
++	printf("ZEUS TOUCH: MISO=gpio%u MOSI=gpio%u id %02x %02x (%s) ready=%d\n",
++	    zt.pins.miso, zt.pins.mosi, id[0], id[1], idok ? "ok" : "bad", ready);
++	return idok || ready == 0;
++}
++
++static void
++zt_thread(void *arg, wait_result_t result)
++{
++	unsigned delay_s = 5;
++	(void)arg;
++	(void)result;
++
++	(void)PE_parse_boot_argn("negronitouchdelay", &delay_s, sizeof(delay_s));
++	printf("NEGRONI TOUCH: zeus ST FTS SPI driver, starting in %u s\n", delay_s);
++	IOSleep(delay_s * 1000u);
++
++	zt.tlmm = (volatile uint8_t *)ml_io_map(ZT_PINS_PA, ZT_PINS_LEN);
++	if (!zt.tlmm) {
++		printf("ZEUS TOUCH: TLMM mapping failed\n");
++		goto out;
++	}
++	(void)PE_parse_boot_argn("zeusspihalfus", &zt.half_us, sizeof(zt.half_us));
++	(void)PE_parse_boot_argn("zeustouchsuperres", &zt.super_resolution,
++	    sizeof(zt.super_resolution));
++	(void)PE_parse_boot_argn("zeustouchpoll", &zt.poll_ms, sizeof(zt.poll_ms));
++	if (!zt.half_us) {
++		zt.half_us = 1;
++	}
++	if (zt.poll_ms < 2 || zt.poll_ms > 100) {
++		zt.poll_ms = zt.poll_ms < 2 ? 2 : 100;
++	}
++	zt.bus.ctx = &zt;
++	zt.bus.cs = zt_cs;
++	zt.bus.clk = zt_clk;
++	zt.bus.mosi = zt_mosi;
++	zt.bus.miso = zt_miso;
++	zt.bus.delay_us = zt_delay_us;
++	zt.bus.half_us = zt.half_us;
++
++	printf("ZEUS TOUCH: FTS bit-banged SPI, half %u us, poll %u ms, raw %ux%u -> %dx%d\n",
++	    zt.half_us, zt.poll_ms, zt.raw_x_max, zt.raw_y_max, ZT_PANEL_W, ZT_PANEL_H);
++
++	/* Power sequence once: rails must be up before the first reset release. */
++	zt_pin_output(zt.pins.reset, 0, 8);
++	zt_power_up();
++
++	{
++		static const struct zt_pins order[2] = {
++			{ 16, 17, 18, 19, 20, 21 },
++			{ 17, 16, 18, 19, 20, 21 },
++		};
++		int found = 0;
++
++		for (unsigned i = 0; i < 2 && !found; i++) {
++			if (zt_probe_order(&order[i])) {
++				found = 1;
++			}
++		}
++		if (!found) {
++			printf("ZEUS TOUCH: no FTS answer on SE4 pins 16..19; stopping\n");
++			goto out;
++		}
++	}
++	zt_set_active_mode();
++	printf("ZEUS TOUCH: running, MISO=gpio%u MOSI=gpio%u, poll %u ms on ATTN\n",
++	    zt.pins.miso, zt.pins.mosi, zt.poll_ms);
++
++	unsigned errors = 0;
++	for (;;) {
++		/*
++		 * Poll the FIFO unconditionally: the DT IRQ flags say active-low
++		 * level, but the observed GPIO21 line reads low while the FIFO is
++		 * empty and is not a reliable gate.  One 0x87 read costs ~150 us
++		 * busy-wait at 500 kHz; 10 ms polling is ~1.5% of one CPU.
++		 */
++		int n = zt_drain_events();
++
++		if (n > 0) {
++			errors = 0;
++			continue;
++		}
++		if (n < 0) {
++			if (++errors >= 10) {
++				printf("ZEUS TOUCH: read errors, releasing contacts\n");
++				zt_release_all();
++				errors = 0;
++			}
++		} else {
++			errors = 0;
++		}
++		IOSleep(zt.poll_ms);
++	}
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++negroni_touch_init(void)
++{
++	int enabled = 1;
++	int log = 0;
++	thread_t thread;
++
++	if (zt.started) {
++		return;
++	}
++	zt.started = true;
++	(void)PE_parse_boot_argn("negronitouch", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("negronitouchlog", &log, sizeof(log));
++	(void)PE_parse_boot_argn("zeustouchlog", &log, sizeof(log));
++	zt.log = log;
++	if (!enabled) {
++		printf("NEGRONI TOUCH: disabled (negronitouch=0)\n");
++		return;
++	}
++	kern_return_t kr = kernel_thread_start(zt_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("NEGRONI TOUCH: kernel_thread_start failed %d\n", kr);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_NEGRONI */
+### bsd/dev/negroni_rpmh.c
+--- bsd/dev/negroni_rpmh.c.beforeFT1	2026-12-16 23:37:06
++++ bsd/dev/negroni_rpmh.c	2026-12-17 00:23:26
+@@ -399,6 +399,10 @@
+ 	}
+ 	/* 0449: touch S3908 supplies (Mu NegroniTouchDxe PowerOn): ldoc6 1.8 V (vcc_1v8),
+ 	 * ldoc3 3.008 V (vdd_2v8); both PMIC5 LDO HPM mode 7, as the ldoc11 vote. */
++	/* FT-1: zeus touch dvdd = L2C (pm8350c_l2, 1800 mV, fixed regulator in zeus FDT) */
++	if (!strcmp(res, "ldoc2") && mv == 1800) {
++		return rh_vreg_enable(res, mv, 7);
++	}
+ 	if (!strcmp(res, "ldoc6") && mv == 1800) {
+ 		return rh_vreg_enable(res, mv, 7);
+ 	}
+### osfmk/arm64/status.c
+--- osfmk/arm64/status.c.beforeFT4	2026-12-16 17:47:17
++++ osfmk/arm64/status.c	2026-12-17 01:28:02
+@@ -1176,14 +1176,28 @@
+ 	uint32_t count)
+ {
+ #if __has_feature(ptrauth_calls)
+-	if ((current_thread()->machine.arm_machine_flags & ARM_MACHINE_THREAD_DISABLE_USER_JOP) ||
+-	    !thread_is_64bit_addr(current_thread())) {
+-		assert((thread->machine.arm_machine_flags & ARM_MACHINE_THREAD_DISABLE_USER_JOP) ||
+-		    !thread_is_64bit_addr(thread));
++	if (arm_user_jop_disabled()) {
+ 		return KERN_SUCCESS;
+ 	}
+ 
+-	if (arm_user_jop_disabled()) {
++	/*
++	 * FT-4 (zeus, 2026-12-17): an arm64 (no-JOP) main binary still loads
++	 * the arm64e shared cache libsystem_pthread, which passes PAC-signed
++	 * threadstart/wqthread pointers to bsdthread_register.  The old early
++	 * return left the signature bits in p_wqthread; workqueue threads then
++	 * started at a PAC-tagged PC (sharingd crashed every launch at
++	 * _start_wqthread, unslid 0x1e26d88b8, far=pc).  Strip the signature
++	 * bits for no-JOP threads instead of only authenticating JOP ones.
++	 */
++	if ((current_thread()->machine.arm_machine_flags & ARM_MACHINE_THREAD_DISABLE_USER_JOP) ||
++	    !thread_is_64bit_addr(current_thread())) {
++		while (count--) {
++			if (*fptrs) {
++				*fptrs = (uintptr_t)ptrauth_strip((void *)*fptrs,
++				    ptrauth_key_function_pointer);
++			}
++			fptrs++;
++		}
+ 		return KERN_SUCCESS;
+ 	}
+ 
+### bsd/kern/negroni_amfi.c
+--- bsd/kern/negroni_amfi.c.beforeFT4	2026-12-13 18:19:23
++++ bsd/kern/negroni_amfi.c	2026-12-17 01:40:54
+@@ -363,7 +363,54 @@
+ 	return copyout(token, (user_addr_t)a[4], sizeof(token));
+ }
+ 
++/*
++ * FT-4 (zeus, 2026-12-17): a BlastDoor service asks whether it is sandboxed
++ * (sandbox_check(getpid(), NULL, 0) != 1 -> Swift fatal "BlastDoor cannot run
++ * unsandboxed."; MessagesBlastDoorService crashed 7x per boot).  Answer 1
++ * only for the process asking about itself with no operation and only when
++ * its signature names a sandbox state flag (com.apple.private.security.
++ * enable-state-flags); the next call is sandbox_enable_state_flag (op 0x41),
++ * which the default branch already accepts.  No profile is enforced here:
++ * as on this kernel for every process.  libsystem_sandbox args:
++ * { u64 *result; i64 pid; const char *operation; ... }.
++ */
+ static int
++negroni_sandbox_check_self(struct proc *p, user_addr_t arg)
++{
++	static int dbg;
++	const uint64_t yes = 1;
++	uint64_t a[3];
++	void *ent, *flags = NULL;
++	int rc;
++
++	if (copyin(arg, a, sizeof(a)) != 0) {
++		return 0;
++	}
++	ent = negroni_proc_entitlements(p);
++	if (ent != NULL) {
++		/* The entitlement is an array of state-flag names, not a bool. */
++		flags = negroni_entitlements_copy_object(ent,
++		    "com.apple.private.security.enable-state-flags");
++	}
++	if (dbg < 12) {
++		char name[32];
++		dbg++;
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("NEGRONI Sandbox: op2 %s self=%d a0=%#llx a1=%lld a2=%#llx ent=%d flags=%d\n",
++		    name, proc_pid(p), (unsigned long long)a[0], (long long)a[1],
++		    (unsigned long long)a[2], ent != NULL, flags != NULL);
++	}
++	rc = 0;
++	if (flags != NULL) {
++		if (a[2] == 0 && a[0] != 0 && (int64_t)a[1] == proc_pid(p)) {
++			rc = copyout(&yes, (user_addr_t)a[0], sizeof(yes));
++		}
++		osobject_release(flags);
++	}
++	return rc;
++}
++
++static int
+ negroni_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(negroni_sandbox_seen & (1ULL << call))) {
+@@ -373,6 +420,8 @@
+ 		printf("NEGRONI Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++	case 2:         /* sandbox_check self (FT-4) */
++		return negroni_sandbox_check_self(p, arg);
+ 	case 4:         /* container path (pid) */
+ 		return negroni_sandbox_container_path(arg);
+ 	case 5:         /* extension issue */
+### bsd/pthread/pthread_shims.c
+--- bsd/pthread/pthread_shims.c.beforeFT6	2026-12-16 21:06:22
++++ bsd/pthread/pthread_shims.c	2026-12-17 01:50:57
+@@ -103,6 +103,7 @@
+ #define ZEUS_THREAD_TAG_PTHREAD            0x10
+ 
+ extern ipc_port_t convert_thread_to_port_immovable(thread_t thread);
++extern thread_qos_t task_compute_main_thread_qos(task_t task);
+ extern kern_return_t machine_thread_set_tsd_base(thread_t thread, mach_vm_offset_t tsd_base);
+ extern int get_preemption_level(void);
+ static uint64_t proc_get_register(struct proc *p);
+@@ -326,8 +327,28 @@
+ 	proc_set_workqueue_quantum_offset(p, data.wq_quantum_expiry_offset);
+ 
+ 	if (init_data != 0) {
++		int relpri = 0;
++		thread_qos_t qos;
++		uint64_t main_qos = 0;
++
+ 		data.version = sizeof(struct zeus_pthread_registration_data);
+-		data.main_qos = 0;
++		/*
++		 * FT-6 (zeus, 2026-12-17): libsystem_pthread's __pthread_bsdthread_init
++		 * copies main_qos from here into __main_qos; leaving it 0 made
++		 * qos_class_main() return QOS_CLASS_UNSPECIFIED and BSServiceQuality
++		 * +main trap (liveactivitiesd SIGTRAP at BoardServices +780, unknown
++		 * qos).  Encode the primary thread's requested QoS exactly like
++		 * _pthread_priority_make_from_thread_qos(qos, relpri, 0).
++		 */
++		qos = thread_get_requested_qos(current_thread(), &relpri);
++		if (qos == THREAD_QOS_UNSPECIFIED) {
++			qos = task_compute_main_thread_qos(current_task());
++		}
++		if (qos && qos < THREAD_QOS_LAST) {
++			main_qos |= (uint64_t)1 << (8 + qos - 1);
++			main_qos |= (uint64_t)(((uint8_t)relpri - 1) & 0xff);
++		}
++		data.main_qos = main_qos;
+ 		data.stack_addr_hint = 0;
+ 		data.mutex_default_policy = 0;
+ 		if (copyout(&data, init_data, init_sz) != 0) {
+### iokit/Kernel/arm/NegroniPlatformExpert.cpp
+--- iokit/Kernel/arm/NegroniPlatformExpert.cpp.beforeFT7	2026-12-13 18:17:52
++++ iokit/Kernel/arm/NegroniPlatformExpert.cpp	2026-12-17 01:58:13
+@@ -9,6 +9,7 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
+ 
+ class NegroniPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(NegroniPlatformExpert);
+@@ -131,6 +132,45 @@
+ 	return "('chosen', 'defaults', 'cpus', 'options')";
+ }
+ 
++/*
++ * FT-7 (zeus, 2026-12-17): libimage4's __darwin_el0_init() panics with
++ * "failed to get product/manifest-properties node" when IORegistryEntryFromPath
++ * cannot find IODeviceTree:/product or /chosen/manifest-properties; cryptexd
++ * loads libimage4 and died in __panic_npx every launch (12x/boot).  Our ADT
++ * omits both nodes; publish empty placeholder nodes with a name property so
++ * the registry lookups succeed (as an unpersonalized device would have).
++ */
++static void
++negroni_publish_iodt_node(IORegistryEntry *parent, const char *name)
++{
++	IORegistryEntry *old, *node;
++	OSData *namedata;
++
++	if (parent == NULL) {
++		return;
++	}
++	old = parent->childFromPath(name, gIODTPlane);
++	if (old != NULL) {
++		old->release();
++		return;
++	}
++	node = OSTypeAlloc(IORegistryEntry);
++	namedata = OSData::withBytes(name, (unsigned int)strlen(name) + 1);
++	if (node == NULL || namedata == NULL || !node->init(NULL)) {
++		OSSafeReleaseNULL(namedata);
++		OSSafeReleaseNULL(node);
++		return;
++	}
++	node->setName(name, gIODTPlane);
++	node->setName(name);
++	node->setProperty("name", namedata);
++	if (node->attachToParent(parent, gIODTPlane)) {
++		IOLog("NEGRONI: published IODeviceTree:%s (FT-7 libimage4)\n", name);
++	}
++	OSSafeReleaseNULL(namedata);
++	node->release();
++}
++
+ void
+ NegroniPlatformExpert::processTopLevel(IORegistryEntry *root)
+ {
+@@ -139,6 +179,14 @@
+ 	 * NEGRONI has no NVRAM controller; publish real CPU/device nodes without
+ 	 * inventing one. createNubs adds the topology's logical CPU/cluster IDs.
+ 	 */
++	negroni_publish_iodt_node(root, "product");
++	{
++		IORegistryEntry *chosen = root->childFromPath("chosen", gIODTPlane);
++		if (chosen != NULL) {
++			negroni_publish_iodt_node(chosen, "manifest-properties");
++			chosen->release();
++		}
++	}
+ 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
+ 	if (cpus != NULL) {
+ 		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
+### bsd/dev/zeus_touch/tlmm.h (new)
+--- /dev/null	2026-12-17 02:05:18
++++ bsd/dev/zeus_touch/tlmm.h	2026-12-17 00:22:31
+@@ -0,0 +1,95 @@
++/*
++ * SM8450 TLMM pin control, MMIO only.
++ *
++ * Layout comes from the vendor kernel's pin table: drivers/pinctrl/qcom/
++ * pinctrl-waipio.h in MiCode/Xiaomi_Kernel_OpenSource (zeus-s-oss):
++ *
++ *     #define REG_BASE 0x100000
++ *     #define REG_SIZE 0x1000
++ *         .ctl_reg = REG_BASE + REG_SIZE * id,      // +0
++ *         .io_reg  = ...               + 4,         // +4
++ *         .intr_cfg_reg = ...          + 8,         // +8
++ *
++ * The device tree node is pinctrl@f000000 with reg = <0x0f000000 0x1000000>
++ * (confirmed by /proc/iomem: "0f000000-0fffffff : f000000.pinctrl"), so
++ *
++ *     pin n ctl = 0x0F000000 + 0x100000 + 0x1000*n = 0x0F100000 + 0x1000*n
++ *
++ * which is exactly the formula the NEGRONI port used. The base below is kept
++ * in that form on purpose: same code as negroni_touch/tlmm.h, no drift.
++ */
++#ifndef ZEUS_TLMM_H
++#define ZEUS_TLMM_H
++
++#include <stdint.h>
++
++#define TLMM_BASE		0x0F100000u
++#define TLMM_CTL(n)		((uint32_t)(n) * 0x1000u)
++#define TLMM_IO(n)		((uint32_t)(n) * 0x1000u + 4u)
++
++#define TLMM_PULL_NONE		0u
++#define TLMM_PULL_DOWN		1u
++#define TLMM_PULL_UP		3u
++#define TLMM_FUNC(f)		((uint32_t)(f) << 2)	/* 0 = plain GPIO */
++#define TLMM_DRIVE_MA(ma)	((uint32_t)((ma) / 2 - 1) << 6)
++#define TLMM_OE			(1u << 9)
++#define TLMM_IN			(1u << 0)
++#define TLMM_OUT		(1u << 1)
++
++/*
++ * zeus touch wiring (merged zeus FDT, /soc/spi@990000/fts@0 + qcom,spi-geni):
++ *   GPIO16..19  SPI on QUPV3 SE4, function "qup4", drive 6, bias-disable
++ *   GPIO20      RESET, active low      (fts,reset-gpio = <&tlmm 20 0>)
++ *   GPIO21      ATTN / IRQ, active low (fts,irq-gpio   = <&tlmm 21 0x2008>)
++ *   GPIO97      touch AVDD fixed-regulator enable, active high
++ *               (/soc/touch_avdd_vreg: gpio = <&tlmm 0x61 0>)
++ *
++ * The DT lists the SPI group as one unordered pin list "gpio16..19". Which of
++ * 16/17 is MISO and which is MOSI is not stated anywhere we can read without
++ * the phone in hand, so the mapping is runtime data (struct zt_pins), and the
++ * driver probes both orders at bring-up. See negroni_touch.c zt_probe_pin_order().
++ */
++#define ZT_PIN_SPI_A		16	/* MISO or MOSI, see above */
++#define ZT_PIN_SPI_B		17	/* the other one */
++#define ZT_PIN_SPI_CLK		18
++#define ZT_PIN_SPI_CS		19
++#define ZT_PIN_RESET		20
++#define ZT_PIN_IRQ		21
++#define ZT_PIN_AVDD_EN		97	/* touch_avdd_vreg, active high */
++#define ZT_FUNC_QUP4		1
++
++static inline void tlmm_cfg(volatile uint8_t *tlmm, unsigned pin, uint32_t cfg)
++{
++	*(volatile uint32_t *)(tlmm + TLMM_CTL(pin)) = cfg;
++}
++
++static inline void tlmm_out(volatile uint8_t *tlmm, unsigned pin, int high)
++{
++	*(volatile uint32_t *)(tlmm + TLMM_IO(pin)) = high ? TLMM_OUT : 0;
++}
++
++static inline int tlmm_in(volatile uint8_t *tlmm, unsigned pin)
++{
++	return (int)(*(volatile uint32_t *)(tlmm + TLMM_IO(pin)) & TLMM_IN);
++}
++
++/* Push-pull output, no pull: used for CLK / MOSI / CS and for RESET. */
++static inline void tlmm_make_output(volatile uint8_t *tlmm, unsigned pin, int level)
++{
++	tlmm_out(tlmm, pin, level);
++	tlmm_cfg(tlmm, pin, TLMM_FUNC(0) | TLMM_DRIVE_MA(6) | TLMM_PULL_NONE | TLMM_OE);
++}
++
++/* Plain input with no pull: used for MISO. */
++static inline void tlmm_make_input(volatile uint8_t *tlmm, unsigned pin)
++{
++	tlmm_cfg(tlmm, pin, TLMM_FUNC(0) | TLMM_DRIVE_MA(2) | TLMM_PULL_NONE);
++}
++
++/* Input with pull-up: used for ATTN (active-low open-drain interrupt). */
++static inline void tlmm_make_input_pullup(volatile uint8_t *tlmm, unsigned pin)
++{
++	tlmm_cfg(tlmm, pin, TLMM_FUNC(0) | TLMM_DRIVE_MA(2) | TLMM_PULL_UP);
++}
++
++#endif /* ZEUS_TLMM_H */
+### bsd/dev/zeus_touch/gpio_spi.h (new)
+--- /dev/null	2026-12-17 02:05:18
++++ bsd/dev/zeus_touch/gpio_spi.h	2026-12-17 00:22:34
+@@ -0,0 +1,101 @@
++/* Polled 4-wire SPI mode 0 over TLMM pins.
++ *
++ * QUPV3 SE4 is a GENI block: driving it needs the SE firmware, the DFS clock
++ * tree and the GPI/DMA pools, and on this platform the DMA block is
++ * secure-locked (the NEGRONI port gave up on QUP for the same reason and bit
++ * banged I2C instead). Bit banging keeps the whole transport in one page of
++ * MMIO with no firmware and no clocks.
++ *
++ * Frame shape matches what the FTS driver expects from spi_sync(): the caller
++ * gives the command bytes and the read bytes for ONE chip-select window, which
++ * is what ftsIO.c fts_writeRead() does with two transfers in one message.
++ *
++ * CPOL = 0, CPHA = 0: clock idles low, the target samples MOSI on the rising
++ * edge, we sample MISO on the rising edge. MSB first.
++ */
++#ifndef ZEUS_GPIO_SPI_H
++#define ZEUS_GPIO_SPI_H
++
++#include <stdint.h>
++
++struct gpio_spi {
++	void *ctx;
++	void (*cs)(void *, int);
++	void (*clk)(void *, int);
++	void (*mosi)(void *, int);
++	int  (*miso)(void *);
++	void (*delay_us)(unsigned);
++	unsigned half_us;	/* half clock period; 1 => ~500 kHz */
++};
++
++/* One bit out, one bit in, inside an already asserted chip select. */
++static inline int gs_bit(struct gpio_spi *g, int out)
++{
++	g->mosi(g->ctx, out);
++	g->delay_us(g->half_us);
++	g->clk(g->ctx, 1);
++	int in = g->miso(g->ctx);
++	g->delay_us(g->half_us);
++	g->clk(g->ctx, 0);
++	return in;
++}
++
++static inline void gs_tx(struct gpio_spi *g, const uint8_t *buf, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		uint8_t v = buf[i];
++		for (unsigned b = 0; b < 8; b++) {
++			gs_bit(g, (v & 0x80) != 0);
++			v = (uint8_t)(v << 1);
++		}
++	}
++}
++
++static inline void gs_rx(struct gpio_spi *g, uint8_t *buf, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		uint8_t v = 0;
++		for (unsigned b = 0; b < 8; b++) {
++			v = (uint8_t)((v << 1) | (gs_bit(g, 1) ? 1 : 0));
++		}
++		buf[i] = v;
++	}
++}
++
++/* One chip-select window: transmit tx, then clock in rx.
++ * cs(1) means "assert" at the protocol layer; the board callback maps it to
++ * the physical active-low CS pin.  Give the target a half period of CS setup
++ * and 10 us of hold (ftsHardware.h SPI_DELAY_CS) around the frame. */
++static inline int gs_xfer(struct gpio_spi *g, const uint8_t *tx, uint32_t txlen,
++                          uint8_t *rx, uint32_t rxlen)
++{
++	g->cs(g->ctx, 1);
++	g->delay_us(g->half_us ? g->half_us : 1);
++	if (txlen) {
++		gs_tx(g, tx, txlen);
++	}
++	if (rxlen) {
++		gs_rx(g, rx, rxlen);
++	}
++	g->delay_us(10);
++	g->cs(g->ctx, 0);
++	return 0;
++}
++
++static inline int gs_write(struct gpio_spi *g, const uint8_t *tx, uint32_t txlen)
++{
++	return gs_xfer(g, tx, txlen, 0, 0);
++}
++
++static inline int gs_read(struct gpio_spi *g, uint8_t *rx, uint32_t rxlen)
++{
++	return gs_xfer(g, 0, 0, rx, rxlen);
++}
++
++/* Worst-case bus time for one transfer, in microseconds, for budget checks. */
++static inline unsigned gs_frame_us(const struct gpio_spi *g, uint32_t txlen, uint32_t rxlen)
++{
++	return (unsigned)((txlen + rxlen) * 8u * 2u * g->half_us);
++}
++
++#endif /* ZEUS_GPIO_SPI_H */
+### bsd/dev/zeus_touch/fts_proto.h (new)
+--- /dev/null	2026-12-17 02:05:18
++++ bsd/dev/zeus_touch/fts_proto.h	2026-12-17 00:22:38
+@@ -0,0 +1,141 @@
++/* ST FingerTipS (FTS) FIFO protocol: constants and decoders.
++ *
++ * Pure C99, no kernel headers, so the decoders can be unit tested on the host
++ * (see fts_proto_test.c). Every constant carries the line it came from in
++ * MiCode/Xiaomi_Kernel_OpenSource branch zeus-s-oss, which is the driver this
++ * phone actually runs.
++ *
++ * Source files:
++ *   drivers/input/touchscreen/fts_spi/fts_lib/ftsHardware.h
++ *   drivers/input/touchscreen/fts_spi/fts_lib/ftsSoftware.h
++ *   drivers/input/touchscreen/fts_spi/fts.c
++ */
++#ifndef ZEUS_FTS_PROTO_H
++#define ZEUS_FTS_PROTO_H
++
++#include <stdint.h>
++
++/* ---- commands (ftsSoftware.h / ftsHardware.h, SPI branch) ---- */
++#define FTS_CMD_SCAN_MODE	0xA0	/* ftsSoftware.h:56 */
++#define FTS_CMD_FEATURE		0xA2	/* ftsSoftware.h:64 */
++#define FTS_CMD_SYSTEM		0xA4	/* ftsSoftware.h:72 */
++#define FTS_CMD_HW_REG_R	0xFB	/* ftsHardware.h SPI branch: 0xFB (I2C uses 0xFA) */
++#define FTS_CMD_HW_REG_W	0xFA	/* ftsHardware.h SPI branch: 0xFA */
++#define FTS_FIFO_CMD_READALL	0x87	/* ftsHardware.h SPI branch: 0x87 (I2C uses 0x86) */
++#define FTS_DUMMY_FIFO		1	/* ftsHardware.h SPI branch: first read byte is dummy */
++#define FTS_DUMMY_FRAMEBUFFER	1	/* ftsHardware.h SPI branch */
++
++#define FTS_SCAN_MODE_ACTIVE	0x00	/* ftsSoftware.h: ~88 */
++#define FTS_ACTIVE_MULTI_TOUCH	0x01	/* ftsSoftware.h: ~99 */
++#define FTS_SYSTEM_LOAD_SYS_INFO 0x01	/* ftsSoftware.h:238 */
++
++#define FTS_ADDR_SIZE_HW_REG	4	/* ftsCore.h ADDR_SIZE_HW_REG = BITS_32 */
++#define FTS_ADDR_DCHIP_ID	0x20000000u	/* ftsHardware.h:204, 4-byte HW register address */
++#define FTS_ADDR_SYSTEM_RESET	0x20000024u	/* ftsHardware.h:190 */
++#define FTS_SYSTEM_RESET_VALUE	0x81
++#define FTS_DCHIP_ID_0		0x36	/* ftsHardware.h:28-38, LSB shared by all parts */
++#define FTS_DCHIP_ID_1_A	0x39
++#define FTS_DCHIP_ID_1_B	0x40	/* SALIXP (this source tree defines SALIXP) */
++#define FTS_DCHIP_ID_1_C	0x48
++#define FTS_DCHIP_ID_1_D	0x50
++
++/* ---- FIFO geometry ---- */
++#define FTS_EVENT_SIZE		8	/* ftsHardware.h:128 */
++#define FTS_FIFO_DEPTH		32	/* ftsHardware.h:129 */
++#define FTS_EVENTS_REMAINING_POS 7	/* fts.c:4750 */
++#define FTS_EVENTS_REMAINING_MASK 0x1F	/* fts.c:4751 */
++
++/* ---- event ids: whole first byte, low nibble carries sub-info ---- */
++#define FTS_EVT_NOEVENT		0x00	/* ftsSoftware.h:273 */
++#define FTS_EVT_CONTROLLER_READY 0x03	/* ftsSoftware.h:274 */
++#define FTS_EVT_ENTER_POINT	0x13	/* ftsSoftware.h:275 */
++#define FTS_EVT_MOTION_POINT	0x23	/* ftsSoftware.h:276 */
++#define FTS_EVT_LEAVE_POINT	0x33	/* ftsSoftware.h:277 */
++#define FTS_EVT_STATUS_UPDATE	0x43	/* ftsSoftware.h:278 */
++#define FTS_EVT_USER_REPORT	0x53	/* ftsSoftware.h:279 */
++#define FTS_EVT_DEBUG		0xE3	/* ftsSoftware.h:280 */
++#define FTS_EVT_ERROR		0xF3	/* ftsSoftware.h:281 */
++
++/* fts.c:4793 dispatches on event[0] >> 4 */
++static inline unsigned fts_event_id(const uint8_t *e)
++{
++	return (unsigned)e[0] >> 4;
++}
++
++static inline int fts_is_point_event(const uint8_t *e)
++{
++	unsigned id = fts_event_id(e);
++	return id == (FTS_EVT_ENTER_POINT >> 4) ||
++	       id == (FTS_EVT_MOTION_POINT >> 4) ||
++	       id == (FTS_EVT_LEAVE_POINT >> 4);
++}
++
++/* Number of further events queued behind this one, already clamped to the FIFO. */
++static inline unsigned fts_events_remaining(const uint8_t *e)
++{
++	unsigned n = e[FTS_EVENTS_REMAINING_POS] & FTS_EVENTS_REMAINING_MASK;
++
++	return n > FTS_FIFO_DEPTH - 1 ? FTS_FIFO_DEPTH - 1 : n;
++}
++
++struct fts_point {
++	unsigned event;		/* whole first byte, e.g. FTS_EVT_MOTION_POINT */
++	unsigned contact;	/* touch id, 0..15 */
++	unsigned type;		/* low nibble of byte 1 */
++	unsigned x, y;		/* raw IC coordinates */
++	unsigned major, minor;	/* contact ellipse, from bytes 0/6/7 */
++};
++
++/*
++ * Decode one 8-byte FIFO record into a point.
++ *
++ * Two coordinate encodings exist and the DT bit picks between them
++ * (zeus has fts,support-super-resolution = 1, so the 16-bit branch is live):
++ *
++ *   super resolution:  x = e[3] << 8 | e[2],  y = e[5] << 8 | e[4]
++ *   legacy 12-bit:     x = (e[3] & 0x0F) << 8 | e[2]
++ *                      y = e[4] << 4 | (e[3] & 0xF0) >> 4
++ *
++ * Reference: fts.c:3860-3866 (fts_enter_pointer_event_handler).
++ * Returns 0 on success, -1 if the record is not a point event.
++ */
++static inline int fts_decode_point(const uint8_t *e, int super_resolution, struct fts_point *out)
++{
++	if (!fts_is_point_event(e)) {
++		return -1;
++	}
++	out->event = e[0];
++	out->type = (unsigned)e[1] & 0x0F;
++	out->contact = ((unsigned)e[1] & 0xF0) >> 4;
++	if (super_resolution) {
++		out->x = ((unsigned)e[3] << 8) | e[2];
++		out->y = ((unsigned)e[5] << 8) | e[4];
++	} else {
++		out->x = (((unsigned)e[3] & 0x0F) << 8) | e[2];
++		out->y = ((unsigned)e[4] << 4) | (((unsigned)e[3] & 0xF0) >> 4);
++	}
++	out->major = (((unsigned)e[0] & 0x0C) << 2) | (((unsigned)e[6] & 0xF0) >> 4);
++	out->minor = (((unsigned)e[7] & 0xC0) >> 2) | ((unsigned)e[6] & 0x0F);
++	return 0;
++}
++
++/*
++ * Map a raw IC coordinate onto a pixel *index*, i.e. the result is always in
++ * [0, dst_px - 1]. Reporting dst_px itself would be one past the last pixel and
++ * would put a touch on the wrong scanline at the very edge.
++ */
++static inline unsigned fts_scale(unsigned v, unsigned src_max, unsigned dst_px)
++{
++	unsigned px;
++
++	if (src_max == 0 || dst_px == 0) {
++		return 0;
++	}
++	if (v > src_max) {
++		v = src_max;
++	}
++	px = (unsigned)(((uint64_t)v * (uint64_t)dst_px) / (uint64_t)src_max);
++	return px < dst_px ? px : dst_px - 1;
++}
++
++#endif /* ZEUS_FTS_PROTO_H */
