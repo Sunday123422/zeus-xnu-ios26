@@ -37,6 +37,16 @@ The IC answered reset-ready (`03`), chip-ID (`36 40`), FIFO reads, and echoed
 `A0 00 01`, but never produced touch point events. The vendor module always
 sends `C0 18 01` on screen-on; missing this "up interrupts mode" command is
 the leading explanation (FT-9). kernel-132 adds `A2 02 01`, `C0 20 00`,
-`C0 18 01` after scan active and logs their rc. Verification needs an on-device
-boot that reaches the UI and a physical touch; check for `ZEUS TOUCH: contact`
-and `NEGRONI HID: touch`.
+`C0 18 01` after scan active and logs their rc.
+
+## Boot 510 (M0010-FC) result: still no touch points
+
+All four commands were sent (`rc=0`) and their status echoes came back
+(`43 01 a0 00 01`, `43 01 a2 02 01`, `43 01 c0 20 00`, `43 01 c0 18 01`),
+chip ID stayed `36 40`, driver heartbeat ran to t=600 s, and the user touched
+the visible UI (fbpx t=480..588..) — yet pts stayed 0 and no contact/HID event
+was logged. So the resume commands alone are not sufficient. Remaining vendor
+paths to inspect: `fts_fw_update` / `fts_init_sensing` (does each cold boot
+download `st_fts_l2.ftb`?), `fts_set_cur_value(mode=10, value=3)`,
+`fts_set_vsync_mode` (`C0 17 ...`), `fts_enable_thp_onoff`, and the full
+probe/init command sequence. See ERROR-LEDGER FT-9.

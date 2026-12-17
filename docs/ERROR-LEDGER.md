@@ -259,6 +259,13 @@
         - 亮屏 resume 序列 = `setScanMode(0,1)` 写 `A0 00 01` → `fts_write_charge_status(2)` 写 `A2 02 01` → `fts_set_report_rate(0)` 写 `C0 20 00` → `fts_up_interrups_mode(1)` 写 `C0 18 01`（另有可选 `C0 17 ...` vsync）；息屏 suspend 写 `C0 18 00`。vendor dmesg 中这些命令都有 echo 事件（如 `Echo event of command = C0 18 01 00 00 00`、`A2 02 01 00 00 01`、`A0 00 01 00 00 03`）。
         - 我们此前只发了 `A0 00 01`，复位后器件未收到 `C0 18 01`（up interrupts mode）→ 能应答 chip ID/FIFO 命令但不产生触点上报，能同时解释 FA/FB 无事件。
       - 代码：`work/zeus_kernel/negroni_touch.c` 新增 `zt_send_cmd3()` 与 `zt_vendor_resume_setup()`（备份 `.beforeFT9`），在 scan active 后依次发 `A2 02 01` / `C0 20 00` / `C0 18 01` 并打印 rc。已上传 Mac 构建 kernel-132（kmake202）。**尚未上机，未标 ✅**；需长 dump 启动到 UI 出来、用户触摸后检查 `ZEUS TOUCH: contact ...` + `NEGRONI HID: touch` 才算验证。
+    - **FT-9 验证 / boot 510（M0010-FC / kernel-132 / signed sha `ed6a54ee…`，`work/bl-510.txt`，08:16 上机，came back adb after 659 s，dump540/reboot600，marker M0010-FC）❌ 未修：命令全部回显但仍无触点事件**：
+      - 启动：`ZEUS TOUCH: scan active -> a0 00 01 rc=0`、`report rate 0 -> c0 20 00 rc=0`、`up interrupts mode -> c0 18 01 rc=0`（无 `charge wired` 的独立打印？日志有 `43 01 a2 02 01` 回显；初始化行显示 `TOUCH: charge wired -> a2 02 01 rc=0` 被 console 交错截断首字符）。
+      - 回显事件全部收到：`43 01 a0 00 01 00 00 00`（与 ready 同批 rem=1）、`43 01 a2 02 01 00 00 02`（rem=2）、`ev[1] 43 01 c0 20 00 00 00 01`、`ev[2] 43 01 c0 18 01 00 00 00`。每 5 s 复读 chip ID 仍 `3640`，hb `polls=288..51224`（t=40..600 s）始终 `ev=2(+0) pts=0(+0) active=0 attn=0 io21=0 avdd=3`；全程 0 条 `ZEUS TOUCH: contact` / `NEGRONI HID: touch ...`。
+      - 用户实机：t=480 界面出现（`fbpx 24/960 colors8`），t=481–588 `82/960 colors3`，t=589 起 `24/960 colors8`；用户报告「顶部还是有红条并且我已触摸」，且 08:26 前已触摸（log 到 t=603/结束，心跳覆盖到 t=600）。**触摸仍在 UI 出现期间发生但 IC 无任何 point 事件进入 FIFO**。
+      - 结论：补 `A2 02 01` / `C0 20 00` / `C0 18 01` **不足**（原 FT-9 假设被实机推翻，保留记录）。触摸链路下一步需查 vendor 的完整上电/FW 初始化（`fts_fw_update`/`fts_init_sensing`/`fts_set_cur_value(mode=10,value=3)`/`st_fts_l2.ftb` 下载或 `C0 17` vsync 等）；用户要求当前先优化崩溃部分，触摸留作下一专项。
+      - 顶部红条：用户确认 boot 510 画面顶部仍有红条（`rdar:45025536` UI 警告条，未修，属已知遗留）。
+      - 同 boot 唯一 CRASH：`CRASH Setup[241] sig 9 code 0x0 slide 0x1b280000` = RunningBoard `scene-update watchdog transgression`（`app<com.apple.purplebuddy>:241`）；reason 关键行：`Elapsed total CPU time (seconds): 10.270 (user 6.220, system 4.050), 100% CPU`，`Elapsed application CPU time (seconds): 0.023, 0% CPU`，`ProcessVisibility: Background`，`WatchdogEvent: scene-update`；t≈158 exec、t≈235 SIGKILL（约 77 s 墙钟）；随后 t≈247 `exec Setup`（pid 271），无 CRASH；t=480 界面出现（详见后续崩溃专项条目）。
 
 ---
 

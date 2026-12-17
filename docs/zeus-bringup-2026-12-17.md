@@ -64,3 +64,17 @@ State at 01:30 CST (see ERROR-LEDGER.md for evidence per entry):
   charging/Setup UI is reached before the dump window closes.
 - Updated copies: `src/zeus_touch/kernel/negroni_touch.c`,
   `docs/ERROR-LEDGER.md` (FT-8/FT-9 entries).
+
+### Boot 510 (M0010-FC, kernel-132) — 08:16–08:27
+
+- Touch vendor resume commands `A2 02 01` / `C0 20 00` / `C0 18 01` all
+  sent with rc=0 and status echoes received; chip ID stayed 36 40; but user
+  touched visible UI (t=480..588) and heartbeat stayed ev=2 pts=0 through
+  t=600. FT-9 hypothesis insufficient; touch remains unfixed (see ledger).
+- Top red strip `rdar:45025536` still visible to user on boot 510.
+- One CRASH in boot 510: Setup[241] SIGKILL scene-update watchdog
+  (10.270 s CPU total/100%, application CPU 0.023 s/0%, visibility
+  Background); Setup[271] relaunched at t≈247; UI appeared at t=480
+  (24/960 colors8 → 82/960 colors3 → 24/960 colors8).
+- FC screenshot state: SpringBoard[28] ~80% CPU on one core throughout,
+  kernel_task ~13.5%, busy 100% even with FB STAT 0 presents/s at static UI.
