@@ -250,6 +250,15 @@
       - **liveactivitiesd 修复 ✅ 实机验证**：`CRASH liveactivitiesd` 15 次 → **0 次**；全 boot 仅 **1 条崩溃**：`Setup[249] sig 9`（RunningBoard scene-update watchdog 0x8badf00d：首次场景渲染墙钟超时，属单核慢启动；Setup 自动重启为 pid 273，`fbpx` t≈326 起显示 Setup 界面 `25/960 max ffffff colors 7`，`Setup[273]` 存活运行）。sharingd/MessagesBlastDoo/MacinTalkAUSP/AccessibilityUIS/cryptexd 均 0 崩溃（本 boot 未见 `exec cryptexd`）。
       - **运行态**：`logd` 从 18–40% 降到 0.5–3.3%，`chronod` ~0.4%，`kernel_task` 5–15%；CPU 大户变为 `SpringBoard[28]` 14–80%（Setup 场景动画期间 60–80%）与 `backboardd[62]` 0.1–65%，总 busy 100%（单核）；帧统计可在日志查 FB STAT。t=211–311 曾充电界面 `82/960 colors3`，t≈326 后 Setup 界面 `25/960 colors7`。触摸驱动运行正常（仍无手指事件，待用户醒后验证）。
       - 结论：kernel-129 的主线程 QoS/编码修复既消除 liveactivitiesd 崩溃，又恢复用户态 QoS，logd/chronod 异常占用消失。下一轮 EZ（kernel-130）验证 FT-7 的 IODT 节点与 cryptexd；后续关注 Setup scene-update watchdog（单核首次渲染慢）与单核动画帧率。
+    - **FT-8（触摸心跳/诊断，kernel-131 / kmake201，2026-12-17 07:5x）**：
+      - **FA boot 508 长跑（M0010-FA / kernel-130，`work/bl-508.txt`）**：持续 5.5 h；`bl-508` 为 4 MiB console ring 的最后 1.15 h（t=15731..19858，总输出 21,794,363 B），仅 `CRASH searchd sig 6` 1 次，无 touch contact/HID 行；尾部 `fbpx 24/960 max ffffff colors 8`。用户报告看到充电界面并已触摸；按发言时间推算触摸在 ring 保留窗口内，但 ring 截断且日志无触摸时间戳，只能确认保留段内没有触点事件（早期 FT-7 驱动初始化日志已被 ring 覆盖）。
+      - **FB boot 509（M0010-FB / kernel-131 / kernel sha `2cd56c2c…`，`work/bl-509.txt`，dump330000）**：首次 `fastboot boot` 触发 BUILD-08（67 s 回 TWRP、无新 slot，原镜像未改重试成功）。心跳每 ~5 s：`polls=287..32083 ev=2(+0) pts=0(+0) active=0 attn=0 id=3640 ctl16=00000000 ctl17..19=00000280 ctl20=000002c0 ctl21=00000003 io21=00000000 avdd=00000003`，每 5 s 复读 chip ID 仍 `36 40`，SPI 正常、0 read error、~71 polls/s；启动两条状态事件 `ev 43 05 01 00 00 00 00 00`、`ev 43 01 a0 00 01 00 00 00`（A0 00 01 回显）。`fbpx` 全程 t=3..393 为 `6/960 colors3`（Apple 启动画面），`Setup[243]` 已 exec 但 393 s 内尚未出 Setup 窗口，用户未在 FB 期间触摸 → 该 boot 只证明**驱动/SPI/触摸 IC 存活且无崩溃（CRASH=0）**，不能作为触摸失败或成功的运行时验证。
+      - 现象归纳：FA/FB 两轮中，触摸 IC 能应答复位 ready 事件、chip ID 与 scan-active 回显，但触摸屏幕后没有 FIFO 触点事件 → 怀疑只发了 A0 00 01，缺少 vendor 开机/亮屏命令序列。
+    - **FT-9（根因定位：vendor fts_touch_spi.ko 的 C0 18 01 up-interrupts 命令；kernel-132 待上机验证）❌ 未修（待上机）**：
+      - 证据来源：手机当前 HyperOS4 vendor 分区自带 `/vendor/lib/modules/1.1/fts_touch_spi.ko`（686,024 B，driver spi ver 5.2.4.1），经 TWRP adb 拉回 `work/fts_touch_spi.ko`；用 zword 反编译 `fts_resume_work`、`fts_set_up_interrupts_mode`、`setScanMode`、`fts_write_charge_status`、`fts_set_vsync_mode`（ELF 符号完整）：
+        - 亮屏 resume 序列 = `setScanMode(0,1)` 写 `A0 00 01` → `fts_write_charge_status(2)` 写 `A2 02 01` → `fts_set_report_rate(0)` 写 `C0 20 00` → `fts_up_interrups_mode(1)` 写 `C0 18 01`（另有可选 `C0 17 ...` vsync）；息屏 suspend 写 `C0 18 00`。vendor dmesg 中这些命令都有 echo 事件（如 `Echo event of command = C0 18 01 00 00 00`、`A2 02 01 00 00 01`、`A0 00 01 00 00 03`）。
+        - 我们此前只发了 `A0 00 01`，复位后器件未收到 `C0 18 01`（up interrupts mode）→ 能应答 chip ID/FIFO 命令但不产生触点上报，能同时解释 FA/FB 无事件。
+      - 代码：`work/zeus_kernel/negroni_touch.c` 新增 `zt_send_cmd3()` 与 `zt_vendor_resume_setup()`（备份 `.beforeFT9`），在 scan active 后依次发 `A2 02 01` / `C0 20 00` / `C0 18 01` 并打印 rc。已上传 Mac 构建 kernel-132（kmake202）。**尚未上机，未标 ✅**；需长 dump 启动到 UI 出来、用户触摸后检查 `ZEUS TOUCH: contact ...` + `NEGRONI HID: touch` 才算验证。
 
 ---
 

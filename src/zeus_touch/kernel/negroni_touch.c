@@ -75,6 +75,10 @@ static struct {
 	uint32_t active;
 	int x[16], y[16];
 	unsigned dbg_ev;
+	unsigned hb_polls;
+	unsigned hb_ev;
+	unsigned hb_pts;
+	uint64_t hb_next;
 	bool started;
 } zt = {
 	.super_resolution = 1,
@@ -263,11 +267,39 @@ zt_wait_ready(unsigned ms)
 }
 
 static int
+zt_send_cmd3(uint8_t b0, uint8_t b1, uint8_t b2, const char *name)
+{
+	uint8_t cmd[3] = { b0, b1, b2 };
+	int rc = gs_write(&zt.bus, cmd, sizeof(cmd));
+
+	printf("ZEUS TOUCH: %s -> %02x %02x %02x rc=%d\n", name, b0, b1, b2, rc);
+	return rc;
+}
+
+static int
 zt_set_active_mode(void)
 {
-	uint8_t cmd[3] = { FTS_CMD_SCAN_MODE, FTS_SCAN_MODE_ACTIVE, FTS_ACTIVE_MULTI_TOUCH };
+	return zt_send_cmd3(FTS_CMD_SCAN_MODE, FTS_SCAN_MODE_ACTIVE,
+	    FTS_ACTIVE_MULTI_TOUCH, "scan active");
+}
 
-	return gs_write(&zt.bus, cmd, sizeof(cmd));
+/*
+ * Xiaomi's fts_resume_work sends these on screen-on after setScanMode
+ * (decompiled from the phone's own vendor fts_touch_spi.ko, driver spi
+ * ver 5.2.4.1):
+ *   A2 02 01  fts_write_charge_status(2)  wired charging noise profile
+ *   C0 20 00  fts_set_report_rate(0)      report rate 0 (vendor log 120 Hz default)
+ *   C0 18 01  fts_up_interrups_mode(1)    "up interrupts mode" enable
+ * The last one is the missing piece: after our bare reset the controller
+ * still answered chip-ID/FIFO commands but never raised touch events; vendor
+ * issues C0 18 01 on every resume.  See docs/ERROR-LEDGER.md FT-9.
+ */
+static void
+zt_vendor_resume_setup(void)
+{
+	zt_send_cmd3(0xA2, 0x02, 0x01, "charge wired");
+	zt_send_cmd3(0xC0, 0x20, 0x00, "report rate 0");
+	zt_send_cmd3(0xC0, 0x18, 0x01, "up interrupts mode");
 }
 
 static void
@@ -299,8 +331,11 @@ zt_drain_events(void)
 	if (zt_read_fifo(1, ev) < 0) {
 		return -1;
 	}
+	if (ev[0] != FTS_EVT_NOEVENT) {
+		zt.hb_ev++;
+	}
 	remaining = fts_events_remaining(ev);
-	if (zt.log && ev[0] != FTS_EVT_NOEVENT && zt.dbg_ev < 64) {
+	if (zt.log && ev[0] != FTS_EVT_NOEVENT && zt.dbg_ev < 256) {
 		zt.dbg_ev++;
 		printf("ZEUS TOUCH: ev %02x %02x %02x %02x %02x %02x %02x %02x rem=%u attn=%d\n",
 		    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7],
@@ -320,6 +355,11 @@ zt_drain_events(void)
 		if (e[0] == FTS_EVT_NOEVENT) {
 			break;
 		}
+		if (i && zt.log && zt.dbg_ev < 256) {
+			zt.dbg_ev++;
+			printf("ZEUS TOUCH: ev[%u] %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			    i, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+		}
 		if (!fts_is_point_event(e)) {
 			continue;
 		}
@@ -327,6 +367,10 @@ zt_drain_events(void)
 			continue;
 		}
 		if (p.contact >= ZT_MAX_CONTACTS) {
+			if (zt.log) {
+				printf("ZEUS TOUCH: contact %u out of range ev %02x %02x\n",
+				    p.contact, e[0], e[1]);
+			}
 			continue;
 		}
 		id = p.contact;
@@ -471,11 +515,22 @@ zt_thread(void *arg, wait_result_t result)
 		}
 	}
 	zt_set_active_mode();
+	zt_vendor_resume_setup();
 	printf("ZEUS TOUCH: running, MISO=gpio%u MOSI=gpio%u, poll %u ms on ATTN\n",
 	    zt.pins.miso, zt.pins.mosi, zt.poll_ms);
 
+	unsigned total_pts = 0;
 	unsigned errors = 0;
+	unsigned hb_last_ev = 0;
+	unsigned hb_last_pts = total_pts;
+	zt.hb_next = mach_absolute_time();
+	{
+		uint64_t interval = 0;
+		clock_interval_to_absolutetime_interval(5000, NSEC_PER_MSEC, &interval);
+		zt.hb_next += interval;
+	}
 	for (;;) {
+		zt.hb_polls++;
 		/*
 		 * Poll the FIFO unconditionally: the DT IRQ flags say active-low
 		 * level, but the observed GPIO21 line reads low while the FIFO is
@@ -486,6 +541,7 @@ zt_thread(void *arg, wait_result_t result)
 
 		if (n > 0) {
 			errors = 0;
+			total_pts += (unsigned)n;
 			continue;
 		}
 		if (n < 0) {
@@ -498,6 +554,26 @@ zt_thread(void *arg, wait_result_t result)
 			errors = 0;
 		}
 		IOSleep(zt.poll_ms);
+		if (zt.log && mach_absolute_time() >= zt.hb_next) {
+			uint8_t hid[2] = { 0, 0 };
+			uint64_t interval = 0;
+			zt_read_chip_id(hid);
+			printf("ZEUS TOUCH: hb polls=%u ev=%u(+%u) pts=%u(+%u) active=%#x attn=%d id=%02x%02x ctl16=%08x ctl17=%08x ctl18=%08x ctl19=%08x ctl20=%08x ctl21=%08x io21=%08x avdd=%08x\n",
+			    zt.hb_polls, zt.hb_ev, zt.hb_ev - hb_last_ev, total_pts, total_pts - hb_last_pts,
+			    zt.active, zt_attn(), hid[0], hid[1],
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_CTL(16)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_CTL(17)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_CTL(18)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_CTL(19)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_CTL(20)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_CTL(21)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_IO(21)),
+			    *(volatile uint32_t *)(zt.tlmm + TLMM_IO(ZT_PIN_AVDD_EN)));
+			hb_last_ev = zt.hb_ev;
+			hb_last_pts = total_pts;
+			clock_interval_to_absolutetime_interval(5000, NSEC_PER_MSEC, &interval);
+			zt.hb_next = mach_absolute_time() + interval;
+		}
 	}
 out:
 	(void)thread_terminate(current_thread());

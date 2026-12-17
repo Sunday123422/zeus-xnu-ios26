@@ -40,3 +40,27 @@ State at 01:30 CST (see ERROR-LEDGER.md for evidence per entry):
   check-in timeout, AccessibilityUIS watchdog, physical finger tap not yet logged
   after the IRQ-polarity fix (unconditional FIFO polling is in kernel-126/127),
   single-core CPU saturation / SMP (cpus>1 hangs), red `rdar:45025536` UIKit strip.
+
+## Update 2026-12-17 08:15 (FT-8/FT-9 touch diagnostics, FC boot pending)
+
+- Boot 507 (M0010-EZ, kernel-130) remains the verified baseline: 0 crashes,
+  Setup UI 109-120 presents/s with GPU present ~215 us.
+- Boot 508 (M0010-FA, kernel-130) ran 5.5 h; retained 4 MiB ring covers last
+  1.15 h, only one `searchd` sig6 crash, no touch point events logged.
+- Boot 509 (M0010-FB, kernel-131 with `negronitouchlog=1` heartbeat) probed
+  driver liveness only: every 5 s polls/ev/pts/id/heartbeat print, chip ID
+  re-read 36 40 every time, SPI alive, ATTN=0, no FIFO events after the two
+  startup status events; Setup window was not yet drawn within the 330 s dump
+  (single-core boot ~7 min) so no user touch test happened. CRASH count 0.
+- Root cause investigation (FT-9): pulled phone's vendor `fts_touch_spi.ko`
+  (driver 5.2.4.1) and decompiled `fts_resume_work`,
+  `fts_set_up_interrupts_mode`, `setScanMode`, `fts_write_charge_status`,
+  `fts_set_vsync_mode`. Vendor screen-on sends `A0 00 01` (scan active),
+  `A2 02 01` (wired charge), `C0 20 00` (report rate 0), `C0 18 01`
+  (up-interrupts mode enable). Our driver only sent `A0 00 01`.
+  Details: `docs/fts-vendor-protocol-2026-12-17.md`.
+- kernel-132 adds those three vendor resume commands (pending on-device
+  verification); `out/M0010-FC.img` uses dump 540000/zeusreboot 600 so the
+  charging/Setup UI is reached before the dump window closes.
+- Updated copies: `src/zeus_touch/kernel/negroni_touch.c`,
+  `docs/ERROR-LEDGER.md` (FT-8/FT-9 entries).
