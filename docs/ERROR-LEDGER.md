@@ -285,6 +285,11 @@
       - `TimingElements ... 120 Hz`；`exec Setup` pid 251 t≈162 → **t≈205 `CRASH Setup[251] sig 9` scene-update watchdog**（同前 Background 10s 墙钟，Setup 第二次 t≈222 exec），t=419 结束前 fbpx 一直 `6/960 colors3`（UI 未出）；SpringBoard 80% 自 t≈200 起，kernel_task ~14%，timer/s ~1000；nvs 仅早期 6+2，无 Setup 场景帧 burst。
       - 结论：**120 Hz 发布模式单独不是稳定修复**；512 的 0 CRASH 是时序偶然（可能受 vsyncticks 首帧或启动 phase 影响）。kernel-134（默认发布 120 Hz，解耦 fFlushTicks）已构建（raw sha `937fbf52…`，signed `231ac45c…`）但只作为后续测试基线，不标 ✅。
       - 下一步：M0010-FI（kernel-134 + `negronifb_castep=319986`，验证 IOMFBDisplayRefresh 步长影响）与 M0010-FJ（`negronifb_modehz=60 negronifb_castep=319986`，验证 60 Hz 心跳能否把 SpringBoard 80% 单核占用降下来，从而稳定让 Setup 完成）；kernel-135（raw sha `0060a6ac…`，M0010-FK）在 `negroni_sample_task` 增加 SpringBoard 主线程 x0–x3/x20 + CADisplayTimer 字段（`+0xd0..+0x108`）诊断，用于确认 `display_timer_callback` 周期/next-deadline 是否异常（待上机）。
+    - **M0010-FI 验证 / boot 514（kernel-134 + `negronifb_castep=319986`，`work/bl-514.txt`，came back 481 s；首启 BUILD-08 67 s，原样重试成功）❌ 未降 CPU、Setup 仍 CRASH**：
+      - 日志：`IOMFBDisplayRefresh step 319986 ticks (8333 us)`（步长变为 319986=16.6ms），但 `modes: TimingElements ... at 120 Hz` 仍 120 Hz；`CRASH Setup[263] sig 9` scene-update watchdog，第二次 `exec Setup` pid 297；fbpx 全程 `6/960 colors3`（无 UI）；SpringBoard[28] 仍 80.9–81.7%，kernel_task 13.8%，timer/s ~935–1124，UI 未出。说明仅改 castep 而显示模式 120Hz 时（QuartzCore 以当前模式 refresh rate 为准）无改善。
+    - **M0010-FJ 验证 / boot 515（kernel-134 + `negronifb_modehz=60 negronifb_castep=319986`，`work/bl-515.txt`，came back 480 s）⚠️ 单次 0 CRASH/UI 出，但 SpringBoard 80% 未降，需复测**：
+      - `IOMFBDisplayRefresh step 319986 ticks`（16.6ms）+ `TimingElements ... at 60 Hz`；全程 `CRASH` 行 **0**；`exec Setup` pid 261 t≈161，活动 2.0→10.2%;fbpx t=190 `82/960 colors3`（充电界面），t=250 起 `91/960 colors11`；无 Setup 看门狗崩溃。SpringBoard[28] 仍 80.0–82.5%、kernel_task ~13.8%、timer/s ~934–1117（未随 60Hz 心跳减半），t=409-419 TOP 中 `searchd[302]` 仅 0.5% 未崩。`expc` 仅 launchd/MSU 与 AccessibilityCon sig9。
+      - 结论：60 Hz 模式+心跳本轮未再触发 Setup CRASH 且 UI 出现，但 **SpringBoard 80% 单核热点与模式/心跳步长无关**（10/120/60Hz、castep 159993/319986 均约 80%）；单次 0 CRASH 尚不能判 ✅，需用 kernel-135 诊断（M0010-FK/FL）确认 display_timer_callback 实际 period/next 并复测 60Hz 组合。
 
 ---
 
