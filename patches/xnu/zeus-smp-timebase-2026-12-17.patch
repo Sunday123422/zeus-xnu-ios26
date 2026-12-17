@@ -1,0 +1,177 @@
+--- osfmk/arm64/cpu.c.beforeSMP1	2026-12-13 18:17:52
++++ osfmk/arm64/cpu.c	2026-12-17 17:10:47
+@@ -1004,6 +1004,100 @@
+ 	}
+ 	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
+ 	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
++}
++#endif
++
++#if defined(NEGRONI)
++/*
++ * SMP timebase alignment.  Under Gunyah each vCPU reads a virtual counter
++ * (CNTVCT_EL0) with a different CNTVOFF: a boot measured them 0.214 s apart
++ * and constant over 300 s.  mach_absolute_time() is ml_get_hwclock() +
++ * getCpuDatap()->cpu_base_timebase, so the scheduler's absolute deadlines
++ * from one CPU look in the past on another and the timer/IPI storm starts
++ * as soon as a secondary runs.  The boot CPU brackets the secondary's read
++ * (c_before / c_after) at bring-up and publishes the secondary's
++ * cpu_base_timebase so both clocks report the same global time.
++ */
++struct negroni_tb_sync_slot {
++	uint32_t ready;
++	uint32_t go;
++	uint32_t done;
++	uint32_t result_ready;
++	uint64_t c_sec;
++	uint64_t c_before;
++	uint64_t c_after;
++	uint64_t sec_base;
++};
++static struct negroni_tb_sync_slot negroni_tb_sync[MAX_CPUS];
++
++#define NEGRONI_TB_TIMEOUT_TICKS ((uint64_t)19200000 * 5)
++
++uint64_t
++negroni_timebase_sync_secondary(void)
++{
++	unsigned int cpu = getCpuDatap()->cpu_number;
++	struct negroni_tb_sync_slot *s;
++	uint64_t start, now;
++
++	if (cpu == 0 || cpu >= MAX_CPUS) {
++		panic("NEGRONI timebase: unexpected secondary cpu=%u", cpu);
++	}
++	s = &negroni_tb_sync[cpu];
++	__atomic_store_n(&s->ready, 1u, __ATOMIC_RELEASE);
++	start = ml_get_hwclock();
++	while (__atomic_load_n(&s->go, __ATOMIC_ACQUIRE) == 0) {
++		now = ml_get_hwclock();
++		if (now - start > NEGRONI_TB_TIMEOUT_TICKS) {
++			panic("NEGRONI timebase: cpu=%u no go from boot CPU", cpu);
++		}
++	}
++	__atomic_store_n(&s->c_sec, ml_get_hwclock(), __ATOMIC_RELAXED);
++	__atomic_store_n(&s->done, 1u, __ATOMIC_RELEASE);
++	start = ml_get_hwclock();
++	while (__atomic_load_n(&s->result_ready, __ATOMIC_ACQUIRE) == 0) {
++		now = ml_get_hwclock();
++		if (now - start > NEGRONI_TB_TIMEOUT_TICKS) {
++			panic("NEGRONI timebase: cpu=%u no result from boot CPU", cpu);
++		}
++	}
++	return __atomic_load_n(&s->sec_base, __ATOMIC_RELAXED);
++}
++
++uint64_t
++negroni_timebase_sync_boot(unsigned int cpu)
++{
++	struct negroni_tb_sync_slot *s;
++	uint64_t start, now, c0, c2, mid, boot_base, base;
++
++	if (cpu == 0 || cpu >= MAX_CPUS) {
++		panic("NEGRONI timebase: bad sync cpu=%u", cpu);
++	}
++	s = &negroni_tb_sync[cpu];
++	start = ml_get_hwclock();
++	while (__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) == 0) {
++		now = ml_get_hwclock();
++		if (now - start > NEGRONI_TB_TIMEOUT_TICKS) {
++			panic("NEGRONI timebase: cpu=%u not ready for sync", cpu);
++		}
++	}
++	c0 = ml_get_hwclock();
++	__atomic_store_n(&s->c_before, c0, __ATOMIC_RELAXED);
++	__atomic_store_n(&s->go, 1u, __ATOMIC_RELEASE);
++	start = ml_get_hwclock();
++	while (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 0) {
++		now = ml_get_hwclock();
++		if (now - start > NEGRONI_TB_TIMEOUT_TICKS) {
++			panic("NEGRONI timebase: cpu=%u no reply", cpu);
++		}
++	}
++	c2 = ml_get_hwclock();
++	__atomic_store_n(&s->c_after, c2, __ATOMIC_RELAXED);
++	mid = c0 + ((c2 - c0) >> 1);
++	boot_base = getCpuDatap()->cpu_base_timebase;
++	base = mid + boot_base - __atomic_load_n(&s->c_sec, __ATOMIC_RELAXED);
++	__atomic_store_n(&s->sec_base, base, __ATOMIC_RELAXED);
++	__atomic_store_n(&s->result_ready, 1u, __ATOMIC_RELEASE);
++	return base;
+ }
+ #endif
+ 
+@@ -1047,7 +1141,15 @@
+ 
+ 	cdp->cpu_decrementer = 0x7FFFFFFFUL;
+ 	cdp->cpu_timebase = timebase_offset;
++#if defined(NEGRONI)
++	/* A cold-brought-up secondary already has the Gunyah-aligned base from
++	 * negroni_timebase_sync_secondary() in arm_init_cpu(). */
++	if (from_boot || cdp == &BootCpuData || ml_is_quiescing()) {
++		cdp->cpu_base_timebase = rtclock_base_abstime;
++	}
++#else
+ 	cdp->cpu_base_timebase = rtclock_base_abstime;
++#endif
+ }
+ 
+ int
+--- osfmk/arm/arm_init.c.beforeSMP1	2026-12-13 18:17:52
++++ osfmk/arm/arm_init.c	2026-12-17 17:10:47
+@@ -735,6 +735,14 @@
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++#if defined(NEGRONI)
++	/* Gunyah CNTVOFF differs per vCPU: align this CPU's counter with the boot CPU
++	 * before anything reads mach_absolute_time() (cpu_timebase_init keeps it). */
++	if (cpu_data_ptr != &BootCpuData) {
++		extern uint64_t negroni_timebase_sync_secondary(void);
++		cpu_data_ptr->cpu_base_timebase = negroni_timebase_sync_secondary();
++	}
++#endif
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs(false);
+--- iokit/Kernel/arm/NegroniCPU.cpp.beforeSMP1	2026-12-13 18:19:23
++++ iokit/Kernel/arm/NegroniCPU.cpp	2026-12-17 17:10:47
+@@ -23,6 +23,7 @@
+ extern "C" boolean_t negroni_cpu_signal_is_enabled(unsigned int cpu);
+ extern "C" void negroni_cpuidle_init(void);     /* osfmk/arm64/negroni_cpuidle.c (0288) */
+ extern "C" void negroni_top_start(void);        /* osfmk/kern/negroni_top.c (0382) */
++extern "C" uint64_t negroni_timebase_sync_boot(unsigned int cpu); /* osfmk/arm64/cpu.c (SMP timebase) */
+ 
+ class NegroniCPU;
+ static NegroniCPU *negroni_cpus[MAX_CPUS];
+@@ -172,6 +173,11 @@
+ 	}
+ 	for (unsigned int i = 0; i < ncpu; i++) {
+ 		NegroniCPU *cpu = __atomic_load_n(&negroni_cpus[i], __ATOMIC_ACQUIRE);
++		if (i != 0) {
++			uint64_t tbbase = negroni_timebase_sync_boot(i);
++			IOLog("NEGRONI CPU: cpu=%u timebase synced base=0x%llx\n",
++			    i, (unsigned long long)tbbase);
++		}
+ 		/* xnu-12377 boots every CPU inside ml_processor_register; the
+ 		 * legacy processor_start() KPI is a no-op that always returns
+ 		 * KERN_FAILURE, so only wait for each CPU to report in. */
+--- osfmk/arm64/machine_routines.c.beforeSMP1	2026-12-13 18:19:23
++++ osfmk/arm64/machine_routines.c	2026-12-17 17:10:47
+@@ -499,6 +499,16 @@
+ uint8_t
+ user_timebase_type(void)
+ {
++#if defined(NEGRONI)
++	uint32_t negroni_cpus = 1;
++	if (PE_parse_boot_argn("cpus", &negroni_cpus, sizeof(negroni_cpus)) &&
++	    negroni_cpus > 1) {
++		/* Gunyah CNTVOFF differs per vCPU; EL0 CNTVCT reads would disagree
++		 * between CPUs.  With USER_TIMEBASE_NONE libsystem uses the mach traps,
++		 * which return the kernel's per-CPU aligned mach_absolute_time(). */
++		return USER_TIMEBASE_NONE;
++	}
++#endif
+ #if HAS_ACNTVCT
+ 	return USER_TIMEBASE_NOSPEC_APPLE;
+ #elif HAS_APPLE_GENERIC_TIMER

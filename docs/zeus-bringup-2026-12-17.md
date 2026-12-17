@@ -91,3 +91,60 @@ State at 01:30 CST (see ERROR-LEDGER.md for evidence per entry):
   entries are ignored -> VSYNC-1 as implemented is refuted.
 - Next: test `negronifb_modehz=120` (published display mode 120 Hz instead of 10 Hz)
   with M0010-FE on the same kernel-133 image.
+
+## Update 2026-12-17 17:15 (boots 512-524, two TimingElements, FW hang, SMP timebase patch)
+
+- Boots 512-515 (mode 60/120Hz + castep, kernel-134..136): SpringBoard main
+  thread single-core spin unchanged (timer/s ~950-1000, busy 100%); 60Hz
+  combination had one 0-CRASH run but no reliable fix.
+- Boot 517 (M0010-FN, kernel-136): single TimingElements (1440x3200@120Hz) +
+  ColorElements RGB8.  `IOMFBDisplay::update_framebuffer_locked` only calls
+  `update_digital_modes()` when `ColorElements > 1 || TimingElements >= 2`;
+  single timing skipped parsing -> invalid Mode -1, mode never valid.
+- Two TimingElements fix (kernel-137+, `src/negroni-fb/NegroniFramebuffer-twotim.cpp`):
+  publish ID1 120Hz (0x780000) and ID2 60Hz (0x3c0000), shared ColorElements.
+  Boots 518-524: `zeus prop ser TimingElements len=740`, ColorElements
+  len=216; `zeus prop q disp0.ColorElements/TimingElements` hit;
+  `PreferredTimingElements`/`DisplayAttributes` queried; `zeus gb backboardd
+  id=0x40 ... sout=44`; **`zeus sel23 colour=1 timing=1 in=2`** proves
+  QuartzCore parsed ModeSet and set the digital out mode.
+- Result: `NEGRONI FB STAT` presents/s rose from 0 to peaks of **114-121**
+  (gpu path, copy ~214-240us) in boots 520/522/523; **boot 522 (M0010-FS,
+  kernel-141) had 0 CRASH**, Setup[280] survived, fbpx colors 7 (first
+  clear fix of Setup's initial scene-update watchdog).  Still open:
+  boots 520/521/523 had Setup sig9 0x8badf00d scene-update watchdog in some
+  runs; late boot 522/521 still busy% 100 on one core, timer/s 1400-2300,
+  backboardd 35-52%, SpringBoard 11-41%.  SMP sampling (boot 521) shows
+  backboardd display.primary in `display_timer_callback -> vsync_callback ->
+  render_for_time -> finish_update -> OGL::MetalContext::flush` and
+  SpringBoard main in `CA::Transaction::commit -> Layer::collect_animations_`
+  deep recursion.  The earlier "mode=0 -> heartbeat inf -> timer 0" story is
+  refuted: bl-517 timer dump had x20+0xe0=0x2580 (= CAHostTimeWithTime(500us))
+  and CA time_scale is correct; source of zero CADisplayTimer period unproven.
+- Device hang (❌): kernel-144 / M0010-FW used the unsafe diagnostic sampler
+  (`snaps[192]`, spin mode sampling all threads of SpringBoard+backboardd
+  every 4s).  First boot hit BUILD-08; retry 16:09:16 fastboot OKAY and the
+  phone never returned adb/fastboot/TWRP; Windows shows only RNDIS
+  VID_1209 PID_0001 Problem 10 without re-enumeration.  No admin rights for
+  pnputil restart / usbipd bind.  Phone needs physical restart (long-press
+  power).  Safe sampler (`exception.c` snaps[48], `negroni_sample.c` no spin)
+  restored before kernel-145.
+- SMP root cause (old boots 210-213, cpus=2): both cores tick for 300s but
+  `busy% 100 100`, ipi/s ~4200/core; per-CPU tick probe shows CPU0 vs CPU1
+  `mach_absolute_time()` differ by a constant ~0.214 s over 300s -> Gunyah
+  gives each vCPU a different CNTVOFF while `cpu_base_timebase` is common,
+  so cross-CPU timer deadlines are badly skewed -> scheduler timer/IPI storm.
+  Fix compiled as **kernel-145** (`patches/xnu/zeus-smp-timebase-2026-12-17.patch`,
+  `scripts/zeus/zeus_smp_patch.py`): boot/secondary handshake in `cpu.c`
+  aligns each secondary's `cpu_base_timebase` (called at top of
+  `arm_init_cpu`, boot half in `NegroniCPU::startAll` with IOLog
+  `NEGRONI CPU: cpu=%u timebase synced base=0x...`); with `cpus>1`
+  `user_timebase_type()` returns USER_TIMEBASE_NONE so libsystem uses the
+  mach time traps returning synchronized kernel time.
+- Build: kernel-145 raw 16,992,160 B sha256 75a42d54..., kmake215 rc=0
+  (0 errors), signed 47092 auth.  Images ready (not booted):
+  `out/M0010-FX.img` (cpus=1 safe baseline, sha256 881cba44..., reboot 240s)
+  and `out/M0010-FY.img` (MU_CPUS=2, sha256 bbee4d50..., reboot 240s).
+  Next after device physical restart: boot FY first, check timebase synced,
+  timer/ipi rates, no `NEGRONI timebase:` panic, Setup survival and stable
+  presents; then evaluate cpus=4/8.  Ledger updated with DISP/SMP/hang entries.
