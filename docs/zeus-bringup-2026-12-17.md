@@ -78,3 +78,16 @@ State at 01:30 CST (see ERROR-LEDGER.md for evidence per entry):
   (24/960 colors8 → 82/960 colors3 → 24/960 colors8).
 - FC screenshot state: SpringBoard[28] ~80% CPU on one core throughout,
   kernel_task ~13.5%, busy 100% even with FB STAT 0 presents/s at static UI.
+
+### Boot 511 (M0010-FD, kernel-133 VSYNC-1) — 13:2x
+
+- First attempt hit BUILD-08 (67 s return, no new slot); unchanged retry booted 511.
+- `negronifb_vsyncticks=1`: FrameInfo entry enqueued every tick after first frame
+  (`zeus vs ticks=600 ... enq=600 id=269`), but `zeus nfy` stayed 0 and SpringBoard
+  main thread stayed 78-81% (timer/s ~950-1016); Setup[258] was still killed by
+  scene-update watchdog at t=241 (Setup[282] relaunched, UI visible by t=357).
+- QuartzCore disassembly: `frame_info_callback` -> `collect_frame_info(id)` removes
+  the FrameInfo once and returns NULL for repeated ids, so repeated-id heartbeat
+  entries are ignored -> VSYNC-1 as implemented is refuted.
+- Next: test `negronifb_modehz=120` (published display mode 120 Hz instead of 10 Hz)
+  with M0010-FE on the same kernel-133 image.
